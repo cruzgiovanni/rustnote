@@ -20,8 +20,11 @@ This puts `Rustnote.app` in `/Applications`, or in `~/Applications` when `/Appli
 
 ```sh
 brew tap cruzgiovanni/rustnote https://github.com/cruzgiovanni/rustnote
+brew trust cruzgiovanni/rustnote
 brew install --cask rustnote
 ```
+
+Homebrew asks you to trust a third-party tap once before it installs from it.
 
 Update with `brew upgrade --cask rustnote`.
 
