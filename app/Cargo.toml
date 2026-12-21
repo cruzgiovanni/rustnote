@@ -55,4 +55,5 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
   "NSViewController",
   "NSWindow",
   "objc2-core-foundation",
+  "objc2-core-graphics",
 ] }

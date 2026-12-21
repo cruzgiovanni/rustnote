@@ -14,8 +14,8 @@ use rustnote_core::markdown::{Kind, Span, Viewport, split_markers, visible_lines
 use rustnote_core::math;
 use std::ops::Range;
 
-pub const PADDING_X: f32 = 28.;
-const PADDING_Y: f32 = 8.;
+pub const PADDING_X: f32 = 40.;
+const PADDING_Y: f32 = 14.;
 const CURSOR_WIDTH: f32 = 2.;
 const CURSOR_HEIGHT_RATIO: f32 = 1.25;
 const CHECKBOX_RATIO: f32 = 0.95;

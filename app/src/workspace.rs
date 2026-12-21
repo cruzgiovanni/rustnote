@@ -1,5 +1,6 @@
 use crate::editor::{Editor, EditorEvent};
 use crate::element::PADDING_X;
+use crate::native_window;
 use crate::note_list::{Card, ListContent, ListKind, NoteList, NoteListEvent};
 use crate::preferences::{self, Preferences};
 use crate::search_field::{SearchEvent, SearchField};
@@ -188,7 +189,8 @@ impl Workspace {
             }
             async {}
         });
-        let restyle = cx.observe_global::<Preferences>(Self::apply_preferences);
+        native_window::paint_background(window, style.palette.background);
+        let restyle = cx.observe_global_in::<Preferences>(window, Self::apply_preferences);
         let appearance = cx.observe_window_appearance(window, |_, window, cx| {
             preferences::set_appearance(window.appearance(), cx);
         });
@@ -215,10 +217,13 @@ impl Workspace {
         workspace
     }
 
-    fn apply_preferences(&mut self, cx: &mut Context<Self>) {
+    fn apply_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let preferences = cx.global::<Preferences>();
         let style = preferences.style();
         self.problems = preferences.problems();
+        if self.palette.background != style.palette.background {
+            native_window::paint_background(window, style.palette.background);
+        }
         self.palette = style.palette;
         self.editor
             .update(cx, |editor, cx| editor.set_style(style, cx));

@@ -29,6 +29,8 @@ use workspace::{Library, Workspace};
 
 const WINDOW_WIDTH: f32 = 560.;
 const WINDOW_HEIGHT: f32 = 680.;
+const MIN_WINDOW_WIDTH: f32 = 400.;
+const MIN_WINDOW_HEIGHT: f32 = 320.;
 const TRAFFIC_LIGHTS_X: f32 = 12.;
 const TRAFFIC_LIGHTS_Y: f32 = 10.;
 
@@ -61,6 +63,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 appears_transparent: true,
                 traffic_light_position: Some(point(px(TRAFFIC_LIGHTS_X), px(TRAFFIC_LIGHTS_Y))),
             }),
+            window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
             app_owns_titlebar_drag: true,
             ..Default::default()
         };
