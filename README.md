@@ -109,14 +109,15 @@ cargo run --release -p rustnote
 cargo test --workspace
 ```
 
-`scripts/bundle.sh` builds `Rustnote.app` with its icon. Compiling the icon needs `actool` from Xcode 26 or newer, so releases are bundled on GitHub Actions.
+`scripts/bundle.sh` builds `Rustnote.app`. It uses the compiled icon in `assets/compiled`, so it does not need Xcode.
 
 ## Releasing
 
-1. Set the new version in `app/Cargo.toml`.
-2. Commit, then tag and push: `git tag v0.2.0 && git push origin main v0.2.0`.
+Raise the version in `app/Cargo.toml` and push it to `main`. The release workflow notices the new version, runs the tests, builds the app, publishes `Rustnote.zip` on GitHub Releases as `v<version>` and updates the Homebrew cask in `Casks/rustnote.rb`. Pushes that keep the version do not release anything.
 
-The release workflow runs the tests, builds and bundles the app, publishes `Rustnote.zip` on GitHub Releases and updates the Homebrew cask in `Casks/rustnote.rb`.
+## Changing the icon
+
+The icon is designed in Icon Composer (`assets/AppIcon.icon`). After changing it, run `scripts/compile-icon.sh` on a Mac with Xcode 26 or newer and commit `assets/compiled`. Releases fail with a clear message if the icon changed and was not compiled again.
 
 ## License
 
