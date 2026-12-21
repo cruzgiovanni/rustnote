@@ -312,9 +312,14 @@ fn build(cx: &mut App) -> Retained<NSWindow> {
     tabs.setCanPropagateSelectedChildViewControllerTitle(false);
     tabs.setTitle(Some(&NSString::from_str(WINDOW_TITLE)));
     let about = about(&releases, main_thread);
-    let contents: [&NSView; 4] = [&general, &appearance, &shortcuts, &about];
+    let contents: [Retained<NSView>; 4] = [
+        Retained::into_super(general),
+        Retained::into_super(appearance),
+        Retained::into_super(shortcuts),
+        Retained::into_super(about),
+    ];
     for ((title, symbol), content) in PANES.into_iter().zip(contents) {
-        let item = NSTabViewItem::tabViewItemWithViewController(&pane(content, main_thread));
+        let item = NSTabViewItem::tabViewItemWithViewController(&Pane::new(content, main_thread));
         let title = NSString::from_str(title);
         let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
             &NSString::from_str(symbol),
@@ -544,21 +549,38 @@ fn stack(
     stack
 }
 
-fn pane(content: &NSView, main_thread: MainThreadMarker) -> Retained<NSViewController> {
-    let size = content.fittingSize();
-    let width = PANE_WIDTH.max(size.width + 2. * PADDING);
-    let pane_size = NSSize::new(width, size.height + 2. * PADDING);
-    content.setFrameOrigin(NSPoint::new(((width - size.width) / 2.).round(), PADDING));
-    content.setFrameSize(size);
-    let view = NSView::initWithFrame(
-        NSView::alloc(main_thread),
-        NSRect::new(NSPoint::new(0., 0.), pane_size),
-    );
-    view.addSubview(content);
-    let controller = NSViewController::new(main_thread);
-    controller.setView(&view);
-    controller.setPreferredContentSize(pane_size);
-    controller
+define_class!(
+    #[unsafe(super(NSViewController))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "RustnoteSettingsPane"]
+    #[ivars = Retained<NSView>]
+    struct Pane;
+
+    impl Pane {
+        #[unsafe(method(loadView))]
+        fn load_view(&self) {
+            let content = self.ivars();
+            let size = content.fittingSize();
+            let width = PANE_WIDTH.max(size.width + 2. * PADDING);
+            let pane_size = NSSize::new(width, size.height + 2. * PADDING);
+            content.setFrameOrigin(NSPoint::new(((width - size.width) / 2.).round(), PADDING));
+            content.setFrameSize(size);
+            let view = NSView::initWithFrame(
+                NSView::alloc(self.mtm()),
+                NSRect::new(NSPoint::new(0., 0.), pane_size),
+            );
+            view.addSubview(content);
+            self.setView(&view);
+            self.setPreferredContentSize(pane_size);
+        }
+    }
+);
+
+impl Pane {
+    fn new(content: Retained<NSView>, main_thread: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(main_thread).set_ivars(content);
+        unsafe { msg_send![super(this), init] }
+    }
 }
 
 struct Choices {
