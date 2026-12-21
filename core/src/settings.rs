@@ -11,6 +11,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 pub const SETTINGS_FILE: &str = "settings.json";
+const BROKEN_SETTINGS_FILE: &str = "settings.broken.json";
 
 const HOURS_PER_DAY: u32 = 24;
 const SECONDS_PER_HOUR: u64 = 3_600;
@@ -235,6 +236,10 @@ impl Settings {
         }
     }
 
+    pub fn set_aside(path: &Path) -> io::Result<()> {
+        fs::rename(path, path.with_file_name(BROKEN_SETTINGS_FILE))
+    }
+
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let json = self.to_json();
         write_atomically(path, |writer| writer.write_all(json.as_bytes()))
@@ -393,6 +398,17 @@ mod tests {
         assert_eq!(Settings::from_json(&json).unwrap(), settings);
         assert!(json.contains("next_note"));
         assert!(!json.contains("new_note"));
+    }
+
+    #[test]
+    fn a_broken_file_is_kept_aside() {
+        let root = tempfile::tempdir().unwrap();
+        let path = Settings::path_in(root.path());
+        fs::write(&path, "{ typo").unwrap();
+        Settings::set_aside(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap(), Settings::default());
+        let kept = fs::read_to_string(root.path().join(BROKEN_SETTINGS_FILE)).unwrap();
+        assert_eq!(kept, "{ typo");
     }
 
     #[test]

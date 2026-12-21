@@ -1,0 +1,12 @@
+{
+  "name": "brasa",
+  "background": "#262322",
+  "text": "#DCD5CE",
+  "h1": "#FF9F55",
+  "h2": "#5BBDF7",
+  "h3": "#D28EF5",
+  "muted": "#95887A",
+  "cursor": "#DCD5CE",
+  "selection": "#4B4038",
+  "result": "#63CC85"
+}

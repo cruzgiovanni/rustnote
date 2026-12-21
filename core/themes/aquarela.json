@@ -1,0 +1,12 @@
+{
+  "name": "aquarela",
+  "background": "#FFFFFF",
+  "text": "#2E2C2A",
+  "h1": "#CF3A2B",
+  "h2": "#0B7A7B",
+  "h3": "#9A3ACB",
+  "muted": "#8A8278",
+  "cursor": "#2E2C2A",
+  "selection": "#FFE6C4",
+  "result": "#0E5072"
+}

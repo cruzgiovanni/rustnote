@@ -9,12 +9,13 @@ use async_channel::Sender;
 use gpui::{App, Global, WindowAppearance, px};
 use rustnote_core::keymap::Action;
 use rustnote_core::settings::Settings;
-use rustnote_core::theme::{Appearance, DEFAULT_THEME, Theme};
-use std::path::PathBuf;
+use rustnote_core::theme::{Appearance, SYSTEM_THEME, Theme, ThemeLibrary};
+use std::path::{Path, PathBuf};
 
 pub struct Preferences {
     settings: Settings,
     path: PathBuf,
+    themes: ThemeLibrary,
     load_problem: Option<String>,
     apply_problems: Vec<String>,
     hotkey_sender: Sender<()>,
@@ -29,33 +30,46 @@ impl Preferences {
         &self.settings
     }
 
-    fn theme_name(&self) -> &str {
-        self.settings.theme_name(self.appearance)
+    pub fn themes(&self) -> &ThemeLibrary {
+        &self.themes
+    }
+
+    fn theme(&self) -> Option<&Theme> {
+        self.themes.get(self.settings.theme_name(self.appearance))
     }
 
     pub fn style(&self) -> EditorStyle {
-        let theme = Theme::builtin_by_name(self.theme_name()).unwrap_or_default();
+        let theme = self.theme().unwrap_or_else(|| {
+            self.themes
+                .get(self.appearance.default_theme())
+                .expect("the default themes are built in")
+        });
         EditorStyle {
-            palette: Palette::from(&theme),
+            palette: Palette::from(theme),
             font_size: px(f32::from(self.settings.font_size.points())),
         }
     }
 
     pub fn problems(&self) -> Vec<String> {
-        let name = self.theme_name();
-        let theme_problem = Theme::builtin_by_name(name)
-            .is_none()
-            .then(|| format!("unknown theme {name:?}, using {DEFAULT_THEME}"));
+        let theme_problem = self.theme().is_none().then(|| {
+            format!(
+                "unknown theme {:?}, using {}",
+                self.settings.theme_name(self.appearance),
+                self.appearance.default_theme()
+            )
+        });
         self.load_problem
             .iter()
             .cloned()
+            .chain(self.themes.problems().iter().cloned())
             .chain(theme_problem)
             .chain(self.apply_problems.iter().cloned())
             .collect()
     }
 }
 
-pub fn init(path: PathBuf, hotkey_sender: Sender<()>, cx: &mut App) {
+pub fn init(root: &Path, hotkey_sender: Sender<()>, cx: &mut App) {
+    let path = Settings::path_in(root);
     let (settings, load_problem) = match Settings::load(&path) {
         Ok(settings) => (settings, None),
         Err(error) => (
@@ -66,13 +80,14 @@ pub fn init(path: PathBuf, hotkey_sender: Sender<()>, cx: &mut App) {
     cx.set_global(Preferences {
         settings,
         path,
+        themes: ThemeLibrary::open(root),
         load_problem,
         apply_problems: Vec::new(),
         hotkey_sender,
         hotkey: None,
         appearance: appearance_of(cx.window_appearance()),
     });
-    apply(cx);
+    apply_keymap(cx);
 }
 
 pub fn set_appearance(window_appearance: WindowAppearance, cx: &mut App) {
@@ -93,20 +108,48 @@ pub fn change(cx: &mut App, edit: impl FnOnce(&mut Settings)) -> Result<(), Stri
     let preferences = cx.global::<Preferences>();
     let mut settings = preferences.settings.clone();
     edit(&mut settings);
+    if preferences.load_problem.is_some() {
+        Settings::set_aside(&preferences.path)
+            .map_err(|error| format!("could not set the broken settings.json aside: {error}"))?;
+    }
     settings
         .save(&preferences.path)
         .map_err(|error| format!("could not save settings.json: {error}"))?;
     let preferences = cx.global_mut::<Preferences>();
+    let keymap_changed = preferences.settings.keymap != settings.keymap;
     preferences.settings = settings;
     preferences.load_problem = None;
-    apply(cx);
+    if !keymap_changed {
+        return Ok(());
+    }
+    apply_keymap(cx);
     match cx.global::<Preferences>().apply_problems.first() {
         Some(problem) => Err(problem.clone()),
         None => Ok(()),
     }
 }
 
-fn apply(cx: &mut App) {
+pub fn reload_themes(cx: &mut App) {
+    cx.global_mut::<Preferences>().themes.reload();
+}
+
+pub fn import_theme(source: &Path, cx: &mut App) -> Result<(), String> {
+    let theme = cx
+        .global_mut::<Preferences>()
+        .themes
+        .import(source)
+        .map_err(|error| error.to_string())?;
+    change(cx, |settings| {
+        let chosen = match (settings.theme.as_str(), theme.appearance()) {
+            (SYSTEM_THEME, Appearance::Light) => &mut settings.light_theme,
+            (SYSTEM_THEME, Appearance::Dark) => &mut settings.dark_theme,
+            _ => &mut settings.theme,
+        };
+        *chosen = theme.name;
+    })
+}
+
+fn apply_keymap(cx: &mut App) {
     let mut problems = Vec::new();
     cx.clear_key_bindings();
     cx.bind_keys(app_menu::key_bindings());

@@ -1,29 +1,36 @@
 use crate::keys::key_name;
 use crate::preferences::{self, Preferences};
 use block2::RcBlock;
-use gpui::{App, AsyncApp, Global, Subscription};
+use gpui::{App, AsyncApp, Global, PathPromptOptions, Subscription};
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSApplication, NSBox, NSBoxType, NSButton, NSColor, NSControlStateValueOff,
     NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags, NSFont, NSGridCellPlacement,
     NSGridView, NSImage, NSImageView, NSLayoutAttribute, NSPopUpButton, NSStackView,
     NSTabViewController, NSTabViewControllerTabStyle, NSTabViewItem, NSTextAlignment, NSTextField,
     NSTitlePosition, NSUserInterfaceLayoutOrientation, NSView, NSViewController, NSWindow,
-    NSWindowStyleMask, NSWindowTabbingMode, NSWindowToolbarStyle,
+    NSWindowDelegate, NSWindowStyleMask, NSWindowTabbingMode, NSWindowToolbarStyle,
 };
-use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSArray, NSNotification, NSPoint, NSRect, NSSize, NSString};
 use rustnote_core::keymap::{Action, Chord, Keymap};
 use rustnote_core::settings::{FontSize, Settings, TrashRetention};
-use rustnote_core::theme::{Rgb, SYSTEM_THEME, Theme};
+use rustnote_core::theme::{Appearance, Rgb, SYSTEM_THEME, Theme};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
+use std::fs;
+use std::path::PathBuf;
 use std::ptr::{self, NonNull};
 
 const WINDOW_TITLE: &str = "Rustnote";
 const RECORDING_TITLE: &str = "Type Shortcut";
 const SYSTEM_THEME_TITLE: &str = "Automatic";
+const LIGHT_THEMES_TITLE: &str = "Light";
+const DARK_THEMES_TITLE: &str = "Dark";
+const IMPORT_THEME_TITLE: &str = "Import Theme…";
+const SHOW_THEMES_TITLE: &str = "Show Themes Folder";
+const THEMES_DETAIL: &str = "A theme is a small JSON file with your own colors.";
 const SHADOW_TITLE: &str = "Show window shadow";
 const SKIP_TRASH_TITLE: &str = "Skip the Trash";
 const SKIP_TRASH_DETAIL: &str =
@@ -42,6 +49,8 @@ const ROW_SPACING: f64 = 14.;
 const DETAIL_SPACING: f64 = 4.;
 const COLUMN_SPACING: f64 = 10.;
 const THEME_ROW_SPACING: f64 = 12.;
+const THEME_GROUP_SPACING: f64 = 8.;
+const BUTTON_SPACING: f64 = 8.;
 const THEME_COLUMN_SPACING: f64 = 24.;
 const CONTROL_WIDTH: f64 = 160.;
 const DETAIL_WIDTH: f64 = 280.;
@@ -70,6 +79,7 @@ const SHORTCUTS: [(Action, &str); 9] = [
     (Action::ExportNote, "Export note:"),
     (Action::OpenSettings, "Settings:"),
 ];
+const APPEARANCE_PANE: isize = 1;
 const PANES: [(&str, &str); 4] = [
     ("General", "gearshape"),
     ("Appearance", "paintpalette"),
@@ -81,6 +91,14 @@ struct SettingsWindow {
     window: Retained<NSWindow>,
     _controller: Retained<SettingsController>,
     _observer: Subscription,
+}
+
+struct KeyMonitor(Retained<AnyObject>);
+
+impl Drop for KeyMonitor {
+    fn drop(&mut self) {
+        unsafe { NSEvent::removeMonitor(&self.0) };
+    }
 }
 
 impl Global for SettingsWindow {}
@@ -100,8 +118,37 @@ pub fn open(cx: &mut App) {
         existing.window.makeKeyAndOrderFront(None);
         return;
     }
+    preferences::reload_themes(cx);
+    let window = build(cx);
+    window.center();
+    window.makeKeyAndOrderFront(None);
+}
+
+fn rebuild_after_import(cx: &mut App) {
+    if !cx.has_global::<SettingsWindow>() {
+        return;
+    }
+    let old = cx.remove_global::<SettingsWindow>().window;
+    let frame = old.frame();
+    old.setDelegate(None);
+    old.close();
+    let window = build(cx);
+    if let Some(tabs) = window
+        .contentViewController()
+        .and_then(|controller| controller.downcast::<NSTabViewController>().ok())
+    {
+        tabs.setSelectedTabViewItemIndex(APPEARANCE_PANE);
+    }
+    window.setFrameTopLeftPoint(NSPoint::new(
+        frame.origin.x,
+        frame.origin.y + frame.size.height,
+    ));
+    window.makeKeyAndOrderFront(None);
+}
+
+fn build(cx: &mut App) -> Retained<NSWindow> {
     let main_thread = MainThreadMarker::new().expect("GPUI runs actions on the main thread");
-    let initial = Choices::for_settings(&Settings::default());
+    let initial = Choices::current(cx);
     let themes: Vec<Retained<NSButton>> = initial
         .theme_titles()
         .iter()
@@ -119,6 +166,8 @@ pub fn open(cx: &mut App) {
             radio
         })
         .collect();
+    let import_theme = push_button(IMPORT_THEME_TITLE, main_thread);
+    let show_themes = push_button(SHOW_THEMES_TITLE, main_thread);
     let light_theme = popup(main_thread);
     let dark_theme = popup(main_thread);
     let shadow = unsafe {
@@ -141,24 +190,15 @@ pub fn open(cx: &mut App) {
     };
     let shortcut_buttons: Vec<Retained<NSButton>> = (0..SHORTCUTS.len())
         .map(|index| {
-            let button = unsafe {
-                NSButton::buttonWithTitle_target_action(&NSString::new(), None, None, main_thread)
-            };
+            let button = push_button("", main_thread);
             button.setTag(index as isize);
             button
         })
         .collect();
 
-    let releases = unsafe {
-        NSButton::buttonWithTitle_target_action(
-            &NSString::from_str(RELEASES_TITLE),
-            None,
-            None,
-            main_thread,
-        )
-    };
+    let releases = push_button(RELEASES_TITLE, main_thread);
 
-    let theme_names = initial.themes.clone();
+    let theme_rows = initial.themes.clone();
     let controller = SettingsController::new(
         Ivars {
             cx: cx.to_async(),
@@ -186,6 +226,10 @@ pub fn open(cx: &mut App) {
         light_theme.setAction(Some(sel!(lightThemeChanged:)));
         dark_theme.setTarget(Some(target));
         dark_theme.setAction(Some(sel!(darkThemeChanged:)));
+        import_theme.setTarget(Some(target));
+        import_theme.setAction(Some(sel!(importTheme:)));
+        show_themes.setTarget(Some(target));
+        show_themes.setAction(Some(sel!(showThemes:)));
         shadow.setTarget(Some(target));
         shadow.setAction(Some(sel!(shadowChanged:)));
         font_size.setTarget(Some(target));
@@ -232,14 +276,22 @@ pub fn open(cx: &mut App) {
         ],
         main_thread,
     );
-    let theme_list = theme_list(&theme_names, &themes, &automatic, main_thread);
+    let theme_list = theme_list(&theme_rows, &themes, &automatic, main_thread);
+    let theme_buttons = stack(
+        &[&import_theme, &show_themes],
+        NSUserInterfaceLayoutOrientation::Horizontal,
+        BUTTON_SPACING,
+        main_thread,
+    );
+    let themes_detail = detail(THEMES_DETAIL, main_thread);
     let appearance = stack(
-        &[&theme_list, &shadow],
+        &[&theme_list, &theme_buttons, &themes_detail, &shadow],
         NSUserInterfaceLayoutOrientation::Vertical,
         2. * ROW_SPACING,
         main_thread,
     );
     appearance.setAlignment(NSLayoutAttribute::Leading);
+    appearance.setCustomSpacing_afterView(BUTTON_SPACING, &theme_buttons);
     let shortcut_rows: Vec<FormRow<'_>> = SHORTCUTS
         .iter()
         .zip(&shortcut_buttons)
@@ -279,17 +331,23 @@ pub fn open(cx: &mut App) {
     window.setTitle(&NSString::from_str(WINDOW_TITLE));
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTabbingMode(NSWindowTabbingMode::Disallowed);
-    window.center();
-    window.makeKeyAndOrderFront(None);
+    window.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
     let observer = cx.observe_global::<Preferences>({
         let controller = controller.clone();
         move |cx| controller.refresh(cx)
     });
     cx.set_global(SettingsWindow {
-        window,
+        window: window.clone(),
         _controller: controller,
         _observer: observer,
     });
+    window
+}
+
+fn push_button(title: &str, main_thread: MainThreadMarker) -> Retained<NSButton> {
+    unsafe {
+        NSButton::buttonWithTitle_target_action(&NSString::from_str(title), None, None, main_thread)
+    }
 }
 
 fn form(rows: &[FormRow<'_>], main_thread: MainThreadMarker) -> Retained<NSGridView> {
@@ -321,23 +379,43 @@ fn form(rows: &[FormRow<'_>], main_thread: MainThreadMarker) -> Retained<NSGridV
 }
 
 fn theme_list(
-    names: &[String],
+    themes: &[Theme],
     radios: &[Retained<NSButton>],
     automatic: &NSView,
     main_thread: MainThreadMarker,
 ) -> Retained<NSGridView> {
-    let views: Vec<Retained<NSArray<NSView>>> = names
-        .iter()
-        .zip(radios)
-        .map(|(name, radio)| match Theme::builtin_by_name(name) {
-            Some(theme) => pair(radio, &swatches(&theme, main_thread)),
-            None => pair(radio, automatic),
-        })
-        .collect();
-    let grid = NSGridView::gridViewWithViews(&NSArray::from_retained_slice(&views), main_thread);
+    let mut rows = vec![pair(&radios[0], automatic)];
+    let mut group_starts = Vec::new();
+    for (index, theme) in themes.iter().enumerate() {
+        let appearance = theme.appearance();
+        if index == 0 || themes[index - 1].appearance() != appearance {
+            let title = match appearance {
+                Appearance::Light => LIGHT_THEMES_TITLE,
+                Appearance::Dark => DARK_THEMES_TITLE,
+            };
+            let spacer = NSTextField::labelWithString(&NSString::new(), main_thread);
+            group_starts.push(rows.len());
+            rows.push(pair(&group_heading(title, main_thread), &spacer));
+        }
+        rows.push(pair(&radios[index + 1], &swatches(theme, main_thread)));
+    }
+    let grid = NSGridView::gridViewWithViews(&NSArray::from_retained_slice(&rows), main_thread);
     grid.setRowSpacing(THEME_ROW_SPACING);
     grid.setColumnSpacing(THEME_COLUMN_SPACING);
+    for row in group_starts {
+        grid.rowAtIndex(row as isize)
+            .setTopPadding(THEME_GROUP_SPACING);
+    }
     grid
+}
+
+fn group_heading(title: &str, main_thread: MainThreadMarker) -> Retained<NSTextField> {
+    let label = NSTextField::labelWithString(&NSString::from_str(title), main_thread);
+    label.setFont(Some(&NSFont::boldSystemFontOfSize(
+        NSFont::smallSystemFontSize(),
+    )));
+    label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    label
 }
 
 fn swatches(theme: &Theme, main_thread: MainThreadMarker) -> Retained<NSStackView> {
@@ -484,13 +562,21 @@ fn pane(content: &NSView, main_thread: MainThreadMarker) -> Retained<NSViewContr
 }
 
 struct Choices {
-    themes: Vec<String>,
+    themes: Vec<Theme>,
+    light_themes: Vec<String>,
+    dark_themes: Vec<String>,
     font_sizes: Vec<u16>,
     retentions: Vec<(TrashRetention, String)>,
 }
 
 impl Choices {
-    fn for_settings(settings: &Settings) -> Self {
+    fn current(cx: &App) -> Self {
+        let preferences = cx.global::<Preferences>();
+        let themes = preferences.themes().themes().cloned().collect();
+        Self::new(preferences.settings(), themes)
+    }
+
+    fn new(settings: &Settings, mut themes: Vec<Theme>) -> Self {
         let mut font_sizes = FONT_SIZES.to_vec();
         let current_size = settings.font_size.points();
         if !font_sizes.contains(&current_size) {
@@ -513,20 +599,30 @@ impl Choices {
                 settings.trash_retention.to_string(),
             ));
         }
-        let themes = std::iter::once(SYSTEM_THEME.to_owned())
-            .chain(Theme::builtin().into_iter().map(|theme| theme.name))
-            .collect();
+        themes.sort_by_key(|theme| theme.appearance() == Appearance::Dark);
+        let names = |appearance: Appearance, chosen: &str| {
+            themes
+                .iter()
+                .filter(|theme| theme.appearance() == appearance || theme.name == chosen)
+                .map(|theme| theme.name.clone())
+                .collect()
+        };
         Self {
+            light_themes: names(Appearance::Light, &settings.light_theme),
+            dark_themes: names(Appearance::Dark, &settings.dark_theme),
             themes,
             font_sizes,
             retentions,
         }
     }
 
+    fn theme_names(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(SYSTEM_THEME).chain(self.themes.iter().map(|theme| theme.name.as_str()))
+    }
+
     fn theme_titles(&self) -> Vec<String> {
-        self.themes
-            .iter()
-            .map(|name| match name.as_str() {
+        self.theme_names()
+            .map(|name| match name {
                 SYSTEM_THEME => SYSTEM_THEME_TITLE.to_owned(),
                 name => capitalized(name),
             })
@@ -548,19 +644,7 @@ impl Choices {
     }
 
     fn theme_index(&self, settings: &Settings) -> Option<usize> {
-        self.themes.iter().position(|name| *name == settings.theme)
-    }
-
-    fn named_themes(&self) -> &[String] {
-        &self.themes[1..]
-    }
-
-    fn named_theme_titles(&self) -> Vec<String> {
-        self.theme_titles().split_off(1)
-    }
-
-    fn named_theme_index(&self, name: &str) -> Option<usize> {
-        self.named_themes().iter().position(|theme| theme == name)
+        self.theme_names().position(|name| name == settings.theme)
     }
 
     fn font_size_index(&self, settings: &Settings) -> Option<usize> {
@@ -588,7 +672,7 @@ struct Ivars {
     skip_trash: Retained<NSButton>,
     shortcut_buttons: Vec<Retained<NSButton>>,
     recording: Cell<Option<usize>>,
-    monitor: RefCell<Option<Retained<AnyObject>>>,
+    monitor: RefCell<Option<KeyMonitor>>,
 }
 
 define_class!(
@@ -603,7 +687,10 @@ define_class!(
         fn theme_changed(&self, sender: &NSButton) {
             let name = usize::try_from(sender.tag())
                 .ok()
-                .and_then(|index| self.ivars().choices.borrow().themes.get(index).cloned());
+                .and_then(|index| {
+                    let choices = self.ivars().choices.borrow();
+                    choices.theme_names().nth(index).map(str::to_owned)
+                });
             if let Some(name) = name {
                 self.change(sender, move |settings| settings.theme = name);
             }
@@ -611,14 +698,14 @@ define_class!(
 
         #[unsafe(method(lightThemeChanged:))]
         fn light_theme_changed(&self, sender: &NSPopUpButton) {
-            if let Some(name) = self.chosen(sender, |choices, index| choices.named_themes().get(index).cloned()) {
+            if let Some(name) = self.chosen(sender, |choices, index| choices.light_themes.get(index).cloned()) {
                 self.change(sender, move |settings| settings.light_theme = name);
             }
         }
 
         #[unsafe(method(darkThemeChanged:))]
         fn dark_theme_changed(&self, sender: &NSPopUpButton) {
-            if let Some(name) = self.chosen(sender, |choices, index| choices.named_themes().get(index).cloned()) {
+            if let Some(name) = self.chosen(sender, |choices, index| choices.dark_themes.get(index).cloned()) {
                 self.change(sender, move |settings| settings.dark_theme = name);
             }
         }
@@ -653,6 +740,22 @@ define_class!(
             self.change(sender, move |settings| settings.delete_immediately = skip);
         }
 
+        #[unsafe(method(importTheme:))]
+        fn import_theme(&self, sender: &NSButton) {
+            self.choose_theme_file(sender.retain());
+        }
+
+        #[unsafe(method(showThemes:))]
+        fn show_themes(&self, sender: &NSButton) {
+            let shown = self.ivars().cx.update(|cx| {
+                let dir = cx.global::<Preferences>().themes().dir().to_owned();
+                fs::create_dir_all(&dir).map(|()| cx.open_with_system(&dir))
+            });
+            if let Err(error) = shown {
+                self.alert(sender, &format!("could not create the themes folder: {error}"));
+            }
+        }
+
         #[unsafe(method(openReleases:))]
         fn open_releases(&self, _: &NSButton) {
             self.ivars().cx.update(|cx| cx.open_url(RELEASES_URL));
@@ -668,12 +771,57 @@ define_class!(
     }
 
     unsafe impl NSObjectProtocol for SettingsController {}
+
+    unsafe impl NSWindowDelegate for SettingsController {
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, _: &NSNotification) {
+            self.ivars()
+                .cx
+                .spawn(async |cx| {
+                    cx.update(|cx| {
+                        cx.remove_global::<SettingsWindow>();
+                    });
+                })
+                .detach();
+        }
+    }
 );
 
 impl SettingsController {
     fn new(ivars: Ivars, main_thread: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(main_thread).set_ivars(ivars);
         unsafe { msg_send![super(this), init] }
+    }
+
+    fn choose_theme_file(&self, sender: Retained<NSButton>) {
+        let controller = self.retain();
+        self.ivars()
+            .cx
+            .spawn(async move |cx| {
+                let answer = cx.update(|cx| {
+                    cx.prompt_for_paths(PathPromptOptions {
+                        files: true,
+                        directories: false,
+                        multiple: false,
+                        prompt: Some("Import".into()),
+                    })
+                });
+                let chosen: Result<Option<PathBuf>, String> = match answer.await {
+                    Ok(Ok(paths)) => Ok(paths.and_then(|paths| paths.into_iter().next())),
+                    Ok(Err(error)) => Err(format!("could not show the open panel: {error:#}")),
+                    Err(_) => Err("the open panel closed unexpectedly".to_owned()),
+                };
+                let imported = match chosen {
+                    Ok(Some(path)) => cx.update(|cx| preferences::import_theme(&path, cx)),
+                    Ok(None) => return,
+                    Err(message) => Err(message),
+                };
+                match imported {
+                    Ok(()) => cx.update(rebuild_after_import),
+                    Err(message) => controller.alert(&sender, &message),
+                }
+            })
+            .detach();
     }
 
     fn chosen<T>(
@@ -688,21 +836,26 @@ impl SettingsController {
     fn refresh(&self, cx: &App) {
         let ivars = self.ivars();
         let settings = cx.global::<Preferences>().settings();
-        let choices = Choices::for_settings(settings);
+        let choices = Choices::current(cx);
         let theme = choices.theme_index(settings);
         for (index, radio) in ivars.themes.iter().enumerate() {
             radio.setState(state(theme == Some(index)));
         }
         let automatic = settings.theme == SYSTEM_THEME;
-        for (popup, name) in [
-            (&ivars.light_theme, &settings.light_theme),
-            (&ivars.dark_theme, &settings.dark_theme),
+        for (popup, names, chosen) in [
+            (
+                &ivars.light_theme,
+                &choices.light_themes,
+                &settings.light_theme,
+            ),
+            (
+                &ivars.dark_theme,
+                &choices.dark_themes,
+                &settings.dark_theme,
+            ),
         ] {
-            fill(
-                popup,
-                &choices.named_theme_titles(),
-                choices.named_theme_index(name),
-            );
+            let titles: Vec<String> = names.iter().map(|name| capitalized(name)).collect();
+            fill(popup, &titles, names.iter().position(|name| name == chosen));
             popup.setEnabled(automatic);
         }
         ivars.shadow.setState(state(settings.window_shadow));
@@ -742,7 +895,7 @@ impl SettingsController {
         let monitor = unsafe {
             NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &handler)
         };
-        *self.ivars().monitor.borrow_mut() = monitor;
+        *self.ivars().monitor.borrow_mut() = monitor.map(KeyMonitor);
     }
 
     fn handle_key(&self, event: &NSEvent) -> bool {
@@ -895,7 +1048,7 @@ mod tests {
             r#"{ "font_size": 15, "trash_retention": "3d", "theme": "areia" }"#,
         )
         .unwrap();
-        let choices = Choices::for_settings(&settings);
+        let choices = Choices::new(&settings, Theme::builtin());
         assert!(choices.font_size_titles().contains(&"15 pt".to_owned()));
         assert!(choices.font_sizes.windows(2).all(|pair| pair[0] < pair[1]));
         let index = choices.retention_index(&settings).unwrap();
@@ -907,18 +1060,29 @@ mod tests {
     #[test]
     fn default_choices_select_the_presets() {
         let settings = Settings::default();
-        let choices = Choices::for_settings(&settings);
+        let choices = Choices::new(&settings, Theme::builtin());
         assert_eq!(choices.font_sizes, FONT_SIZES);
         let index = choices.retention_index(&settings).unwrap();
         assert_eq!(choices.retention_titles()[index], "1 day");
         assert_eq!(choices.theme_index(&settings), Some(0));
         assert_eq!(choices.theme_titles()[0], SYSTEM_THEME_TITLE);
         assert_eq!(choices.theme_titles()[1], "Papel");
-        assert_eq!(choices.named_theme_titles()[0], "Papel");
-        let light = choices.named_theme_index(&settings.light_theme).unwrap();
-        let dark = choices.named_theme_index(&settings.dark_theme).unwrap();
-        assert_eq!(choices.named_theme_titles()[light], "Papel");
-        assert_eq!(choices.named_theme_titles()[dark], "Grafite");
+        assert_eq!(choices.light_themes, ["papel", "areia", "aquarela"]);
+        assert_eq!(choices.dark_themes, ["grafite", "noite", "brasa"]);
+    }
+
+    #[test]
+    fn a_mode_lists_its_own_themes_and_the_one_in_use() {
+        let settings = Settings {
+            light_theme: "noite".to_owned(),
+            ..Settings::default()
+        };
+        let choices = Choices::new(&settings, Theme::builtin());
+        assert_eq!(
+            choices.light_themes,
+            ["papel", "areia", "aquarela", "noite"]
+        );
+        assert_eq!(choices.theme_titles()[4], "Grafite");
     }
 
     #[test]

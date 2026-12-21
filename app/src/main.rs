@@ -23,7 +23,6 @@ use gpui::{
     size,
 };
 use gpui_platform::application;
-use rustnote_core::settings::Settings;
 use rustnote_core::store::Store;
 use std::error::Error;
 use workspace::{Library, Workspace};
@@ -38,14 +37,13 @@ const TRAFFIC_LIGHTS_Y: f32 = 10.;
 fn main() -> Result<(), Box<dyn Error>> {
     let root = Store::default_root().ok_or("HOME is not set")?;
     let library = Library::open(Store::open(&root)?)?;
-    let settings_path = Settings::path_in(&root);
     let (hotkey_sender, hotkey_presses) = async_channel::bounded(1);
 
     let app = application().with_quit_mode(QuitMode::Explicit);
     app.on_reopen(|cx| cx.activate(true));
     app.run(move |cx: &mut App| {
         app_menu::register_handlers(cx);
-        preferences::init(settings_path, hotkey_sender, cx);
+        preferences::init(&root, hotkey_sender, cx);
         cx.spawn(async move |cx| {
             while hotkey_presses.recv().await.is_ok() {
                 cx.update(app_menu::toggle_app);
