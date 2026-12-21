@@ -453,19 +453,25 @@ impl Editor {
         if std::mem::take(&mut self.reveal_cursor) {
             let cursor = rows.of_char(self.selection.head);
             let full_rows = ((height / line_height).floor() as usize).max(1);
+            let gap = match anchor.line == 0 && cursor.line > 0 {
+                true => metrics.command_gap,
+                false => px(0.),
+            };
             let fits_below = rows
                 .distance(anchor, cursor, full_rows)
-                .is_some_and(|steps| line_height * (steps + 1) as f32 - offset <= height);
+                .is_some_and(|steps| line_height * (steps + 1) as f32 + gap - offset <= height);
             if cursor < anchor || (cursor == anchor && offset > px(0.)) {
                 anchor = cursor;
                 offset = px(0.);
             } else if !fits_below {
                 anchor = cursor;
-                for _ in 1..full_rows {
-                    match rows.previous(anchor) {
-                        Some(previous) => anchor = previous,
-                        None => break,
+                let mut covered = metrics.row_height(cursor.line);
+                while let Some(previous) = rows.previous(anchor) {
+                    covered += metrics.row_height(previous.line);
+                    if covered > height {
+                        break;
                     }
+                    anchor = previous;
                 }
                 offset = px(0.);
             }
@@ -480,12 +486,12 @@ impl Editor {
             Some((cached, anchor, offset)) if *cached == key => (*anchor, *offset),
             _ => {
                 let mut last = rows.of_char(self.buffer.len_chars());
-                let mut content_below = line_height;
+                let mut content_below = metrics.row_height(last.line);
                 while content_below < height {
                     match rows.previous(last) {
                         Some(previous) => {
                             last = previous;
-                            content_below += line_height;
+                            content_below += metrics.row_height(previous.line);
                         }
                         None => break,
                     }
@@ -1195,24 +1201,23 @@ impl Editor {
         let Some(metrics) = self.layout().map(|layout| layout.metrics) else {
             return;
         };
-        let line_height = metrics.line_height;
         let mut rows = element::rows(&self.buffer, &metrics, window);
         let mut anchor = rows.containing(self.scroll_anchor.line, self.scroll_anchor.start);
-        let mut offset = self.scroll_offset - event.delta.pixel_delta(line_height).y;
+        let mut offset = self.scroll_offset - event.delta.pixel_delta(metrics.line_height).y;
         while offset < px(0.) {
             match rows.previous(anchor) {
                 Some(previous) => {
                     anchor = previous;
-                    offset += line_height;
+                    offset += metrics.row_height(previous.line);
                 }
                 None => offset = px(0.),
             }
         }
-        while offset >= line_height {
+        while offset >= metrics.row_height(anchor.line) {
             match rows.next(anchor) {
                 Some(next) => {
+                    offset -= metrics.row_height(anchor.line);
                     anchor = next;
-                    offset -= line_height;
                 }
                 None => offset = px(0.),
             }

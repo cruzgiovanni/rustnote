@@ -30,6 +30,7 @@ const BADGE_OPACITY: f32 = 0.14;
 const FIND_OPACITY: f32 = 0.22;
 const CURRENT_FIND_OPACITY: f32 = 0.45;
 const COMMAND_MENU_GAP: f32 = 4.;
+const COMMAND_LINE_GAP_RATIO: f32 = 0.5;
 
 pub type WrapFn<'a> = Box<dyn FnMut(&str) -> Vec<usize> + 'a>;
 
@@ -39,9 +40,17 @@ pub struct Metrics {
     pub line_height: Pixels,
     pub char_width: Pixels,
     pub wrap_width: Pixels,
+    pub command_gap: Pixels,
 }
 
 impl Metrics {
+    pub fn row_height(&self, line: usize) -> Pixels {
+        match line {
+            0 => self.line_height + self.command_gap,
+            _ => self.line_height,
+        }
+    }
+
     fn long_line_columns(&self) -> usize {
         (self.wrap_width / self.char_width).floor().max(1.) as usize
     }
@@ -67,7 +76,6 @@ pub fn rows<'a>(buffer: &'a Buffer, metrics: &Metrics, window: &Window) -> Rows<
 
 pub struct EditorLayout {
     pub metrics: Metrics,
-    first_row_top: Pixels,
     rows: Vec<LaidRow>,
     checkboxes: Vec<Checkbox>,
 }
@@ -117,9 +125,11 @@ impl LaidRow {
 
 impl EditorLayout {
     pub fn char_for_point(&self, position: Point<Pixels>) -> Option<usize> {
-        let row = ((position.y - self.first_row_top) / self.metrics.line_height).floor();
-        let index = (row.max(0.) as usize).min(self.rows.len().checked_sub(1)?);
-        Some(self.rows[index].char_for_x(position.x))
+        let above = self
+            .rows
+            .partition_point(|laid| laid.origin.y <= position.y);
+        let laid = self.rows.get(above.saturating_sub(1))?;
+        Some(laid.char_for_x(position.x))
     }
 
     pub fn position_for_char(&self, at: usize) -> Option<Point<Pixels>> {
@@ -242,6 +252,10 @@ impl EditorElement {
             line_height: style.line_height(),
             char_width,
             wrap_width: text_bounds.size.width.max(char_width),
+            command_gap: match self.editor.read(cx).command() {
+                Some(_) => (style.line_height() * COMMAND_LINE_GAP_RATIO).round(),
+                None => px(0.),
+            },
         };
         let previous = self.editor.update(cx, |editor, _| {
             editor.prepare_scroll(&metrics, text_bounds.size.height, window);
@@ -264,7 +278,7 @@ impl EditorElement {
         let buffer = editor.buffer();
         let (anchor, offset) = key.scroll;
         let line_height = metrics.line_height;
-        let first_row_top = text_bounds.top() - offset;
+        let mut row_top = text_bounds.top() - offset;
         let row_count = ((text_bounds.size.height + offset) / line_height).ceil() as usize + 1;
         let visible = visible_rows(&mut rows(buffer, &metrics, window), anchor, row_count);
 
@@ -325,11 +339,9 @@ impl EditorElement {
                     is_last_in_line: visible_row.is_last_in_line,
                     text,
                     shaped,
-                    origin: point(
-                        text_bounds.left(),
-                        first_row_top + line_height * laid_rows.len() as f32,
-                    ),
+                    origin: point(text_bounds.left(), row_top),
                 });
+                row_top += metrics.row_height(line);
                 let laid = &laid_rows[laid_rows.len() - 1];
                 for span in &spans {
                     let first = laid.start + laid.text[..span.start].chars().count();
@@ -394,7 +406,6 @@ impl EditorElement {
             key,
             layout: EditorLayout {
                 metrics,
-                first_row_top,
                 rows: laid_rows,
                 checkboxes,
             },
@@ -636,18 +647,15 @@ fn selection_quad(
     if start == end && !covers_break {
         return None;
     }
-    let break_width = if covers_break {
-        metrics.char_width
+    let (break_width, height) = if covers_break {
+        (metrics.char_width, metrics.row_height(laid.line))
     } else {
-        px(0.)
+        (px(0.), metrics.line_height)
     };
     Some(fill(
         Bounds::from_corners(
             point(laid.x_for_char(start), laid.origin.y),
-            point(
-                laid.x_for_char(end) + break_width,
-                laid.origin.y + metrics.line_height,
-            ),
+            point(laid.x_for_char(end) + break_width, laid.origin.y + height),
         ),
         style.palette.selection,
     ))
@@ -814,6 +822,19 @@ mod tests {
             .map(|run| (run.len, run.underline.is_some()))
             .collect();
         assert_eq!(pieces, [(1, false), (2, true), (1, false), (5, true)]);
+    }
+
+    #[test]
+    fn only_the_command_line_has_a_gap_below() {
+        let metrics = Metrics {
+            font_size: px(14.),
+            line_height: px(21.),
+            char_width: px(8.),
+            wrap_width: px(400.),
+            command_gap: px(11.),
+        };
+        assert_eq!(metrics.row_height(0), px(32.));
+        assert_eq!(metrics.row_height(1), px(21.));
     }
 
     #[test]
