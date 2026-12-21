@@ -1,8 +1,22 @@
-# Rustnote
+<p align="center">
+  <img src="assets/icon.png" width="128" height="128" alt="Rustnote icon">
+</p>
+
+<h1 align="center">Rustnote</h1>
 
 A quick notepad for macOS, written in Rust. Open it with ⌥S from anywhere, write, and hide it again. Notes are plain Markdown files on your Mac: no account, no sync, no cloud.
 
 Rustnote is built to stay out of the way. It idles at about 30 MB of memory and 0% CPU, and the app is a single 7 MB binary.
+
+## Privacy
+
+**Rustnote collects no data, and your notes never leave your Mac.**
+
+* It works entirely offline: the app never connects to the internet, not even to check for updates.
+* No account, no analytics, no tracking and no crash reports.
+* Your notes are plain files in [a folder you can open](#your-notes), and the code is open for anyone to check.
+
+Links you ⌘-click, and the **View Releases** button in Settings, open in your browser.
 
 ## Install
 
@@ -26,7 +40,7 @@ brew install --cask rustnote
 
 Homebrew asks you to trust a third-party tap once before it installs from it.
 
-Update with `brew upgrade --cask rustnote`.
+Update with `brew update && brew upgrade --cask rustnote`.
 
 **From a release**
 
@@ -42,7 +56,7 @@ Download `Rustnote.zip` from the [latest release](https://github.com/cruzgiovann
 * **Find in the note.** ⌘F, then Enter or ⌘G for the next match and ⇧Enter or ⇧⌘G for the previous one.
 * **Trash with undo.** ⌘D moves a note to the trash, and a short notice lets you undo it. Trashed notes are erased after a day, or after the time you choose.
 * **Picks up where you left off.** Rustnote reopens the last note with the cursor where it was.
-* **Native macOS.** Right-click for spelling suggestions and Look Up, a real Settings window, light and dark themes that follow the system.
+* **Native macOS.** Right-click for spelling suggestions and Look Up, a real Settings window, light and dark themes that follow the system, with the theme you choose for each mode.
 * **Export.** ⌘E saves the note as Markdown (`.md`) or plain text (`.txt`).
 
 ## Shortcuts
@@ -72,6 +86,9 @@ The shortcuts with a name can be changed in Settings or in `settings.json`.
 ```json
 {
   "theme": "system",
+  "light_theme": "papel",
+  "dark_theme": "grafite",
+  "window_shadow": true,
   "font_size": 14,
   "trash_retention": "1d",
   "delete_immediately": false,
@@ -81,7 +98,9 @@ The shortcuts with a name can be changed in Settings or in `settings.json`.
 }
 ```
 
-* `theme`: `system` follows the macOS appearance. The built-in themes are `papel` and `areia` (light) and `grafite` and `noite` (dark).
+* `theme`: `system` follows the macOS appearance, and a theme name keeps that theme in both modes. The built-in themes are `papel` and `areia` (light) and `grafite` and `noite` (dark).
+* `light_theme` and `dark_theme`: the themes `system` uses in Light Mode and in Dark Mode.
+* `window_shadow`: `false` removes the shadow around the window.
 * `font_size`: 9 to 36. The editor font is Menlo.
 * `trash_retention`: how long trashed notes are kept, such as `"12h"`, `"7d"` or `"never"`.
 * `delete_immediately`: skip the trash and erase notes right away.
@@ -120,7 +139,7 @@ Raise the version in `app/Cargo.toml` and push it to `main`. The release workflo
 
 ## Changing the icon
 
-The icon is designed in Icon Composer (`assets/AppIcon.icon`). After changing it, run `scripts/compile-icon.sh` on a Mac with Xcode 26 or newer and commit `assets/compiled`. Releases fail with a clear message if the icon changed and was not compiled again.
+The icon is designed in Icon Composer (`assets/AppIcon.icon`). After changing it, run `scripts/compile-icon.sh` on a Mac with Xcode 26 or newer and commit `assets/compiled`. `assets/icon.png` is the picture at the top of this page; export it again from Icon Composer. Releases fail with a clear message if the icon changed and was not compiled again.
 
 ## License
 
