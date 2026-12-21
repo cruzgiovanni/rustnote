@@ -3,15 +3,17 @@ use crate::history::Selection;
 use crate::style::{EditorStyle, FONT_FAMILY};
 use crate::wrap::{Row, Rows, display_text};
 use gpui::{
-    App, BorderStyle, Bounds, ContentMask, Element, ElementId, ElementInputHandler, Entity,
-    Focusable, Font, GlobalElementId, IndentAdjustment, InspectorElementId, LayoutId, LineFragment,
-    PaintQuad, PathBuilder, Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun,
-    UnderlineStyle, Window, fill, font, outline, point, px, relative, size, transparent_black,
+    AnyElement, App, AvailableSpace, BorderStyle, Bounds, ContentMask, Element, ElementId,
+    ElementInputHandler, Entity, Focusable, Font, GlobalElementId, IndentAdjustment,
+    InspectorElementId, LayoutId, LineFragment, PaintQuad, PathBuilder, Pixels, Point, ShapedLine,
+    SharedString, Style, TextAlign, TextRun, UnderlineStyle, Window, fill, font, outline, point,
+    px, relative, size, transparent_black,
 };
 use rustnote_core::buffer::Buffer;
+use rustnote_core::commands::{self, NoteCommand};
 use rustnote_core::lists::CHECKED;
-use rustnote_core::markdown::{Kind, Span, Viewport, split_markers, visible_lines};
-use rustnote_core::math;
+use rustnote_core::markdown::{Kind, Span, Viewport, overlay, split_markers, visible_lines};
+use rustnote_core::{math, sum};
 use std::ops::Range;
 
 pub const PADDING_X: f32 = 40.;
@@ -27,6 +29,7 @@ const BADGE_RADIUS: f32 = 5.;
 const BADGE_OPACITY: f32 = 0.14;
 const FIND_OPACITY: f32 = 0.22;
 const CURRENT_FIND_OPACITY: f32 = 0.45;
+const COMMAND_MENU_GAP: f32 = 4.;
 
 pub type WrapFn<'a> = Box<dyn FnMut(&str) -> Vec<usize> + 'a>;
 
@@ -194,40 +197,36 @@ struct VisibleRow {
     is_last_in_line: bool,
 }
 
-impl Element for EditorElement {
-    type RequestLayoutState = ();
-    type PrepaintState = Option<Frame>;
+pub struct Prepaint {
+    frame: Option<Frame>,
+    command_menu: Option<AnyElement>,
+}
 
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut style = Style::default();
-        style.size.width = relative(1.).into();
-        style.size.height = relative(1.).into();
-        (window.request_layout(style, [], cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
+impl EditorElement {
+    fn prepaint_command_menu(
+        &self,
+        frame: &Frame,
         bounds: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
-    ) -> Self::PrepaintState {
+    ) -> Option<AnyElement> {
+        let mut menu = self
+            .editor
+            .update(cx, |editor, cx| editor.command_menu(cx))?;
+        let caret = frame.layout.position_for_char(frame.key.selection.head)?;
+        let size = menu.layout_as_root(AvailableSpace::min_size(), window, cx);
+        let gap = px(COMMAND_MENU_GAP);
+        let below = caret.y + frame.layout.metrics.line_height + gap;
+        let top = if below + size.height > bounds.bottom() {
+            caret.y - gap - size.height
+        } else {
+            below
+        };
+        menu.prepaint_at(point(bounds.left() + px(PADDING_X), top), window, cx);
+        Some(menu)
+    }
+
+    fn frame(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) -> Frame {
         let text_bounds = Bounds::new(
             point(bounds.left() + px(PADDING_X), bounds.top() + px(PADDING_Y)),
             size(
@@ -260,7 +259,7 @@ impl Element for EditorElement {
             scale_factor: window.scale_factor(),
         };
         if let Some(previous) = previous.filter(|previous| previous.key == key) {
-            return Some(previous);
+            return previous;
         }
         let buffer = editor.buffer();
         let (anchor, offset) = key.scroll;
@@ -270,7 +269,7 @@ impl Element for EditorElement {
         let visible = visible_rows(&mut rows(buffer, &metrics, window), anchor, row_count);
 
         let marked = key.marked.clone();
-        let is_math = editor.is_math();
+        let command = editor.command();
         let head = key.selection.head;
         let mut laid_rows: Vec<LaidRow> = Vec::with_capacity(visible.len());
         let mut checkboxes = Vec::new();
@@ -289,12 +288,18 @@ impl Element for EditorElement {
                 continue;
             };
             let line_start = buffer.line_to_char(line);
-            let line_spans = if is_math {
-                let mut spans = Vec::new();
-                math::highlight(&styled.text, line, editor.math_variables(), &mut spans);
-                spans
-            } else {
-                split_markers(&styled.spans)
+            let is_whole_line = first_column == 0 && group[group.len() - 1].is_last_in_line;
+            let line_spans = match command {
+                Some(_) if line == 0 => commands::highlight(&styled.text),
+                Some(NoteCommand::Math) => math::highlight(&styled.text, editor.math_variables()),
+                Some(NoteCommand::Sum) if is_whole_line => {
+                    let spans = split_markers(&styled.spans);
+                    match sum::amount(&styled.text) {
+                        Some(amount) => overlay(&spans, &amount.bytes, Kind::Variable),
+                        None => spans,
+                    }
+                }
+                _ => split_markers(&styled.spans),
             };
             for visible_row in group {
                 let local = visible_row.row.start - first_column..visible_row.end - first_column;
@@ -350,7 +355,7 @@ impl Element for EditorElement {
             .iter()
             .filter(|laid| laid.is_last_in_line)
             .filter_map(|laid| {
-                let result = editor.math_result(laid.line)?;
+                let result = editor.result(laid.line)?;
                 Some(math_result(laid, result, &metrics, &style, &font, window))
             })
             .collect();
@@ -385,7 +390,7 @@ impl Element for EditorElement {
                 )
             });
 
-        Some(Frame {
+        Frame {
             key,
             layout: EditorLayout {
                 metrics,
@@ -398,7 +403,50 @@ impl Element for EditorElement {
             badges,
             found,
             results,
-        })
+        }
+    }
+}
+
+impl Element for EditorElement {
+    type RequestLayoutState = ();
+    type PrepaintState = Prepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        style.size.height = relative(1.).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let frame = self.frame(bounds, window, cx);
+        let command_menu = self.prepaint_command_menu(&frame, bounds, window, cx);
+        Prepaint {
+            frame: Some(frame),
+            command_menu,
+        }
     }
 
     fn paint(
@@ -417,7 +465,7 @@ impl Element for EditorElement {
             ElementInputHandler::new(bounds, self.editor.clone()),
             cx,
         );
-        let Some(frame) = prepaint.take() else {
+        let Some(frame) = prepaint.frame.take() else {
             return;
         };
         let layout = &frame.layout;
@@ -463,6 +511,9 @@ impl Element for EditorElement {
             }
         });
         self.editor.update(cx, |editor, _| editor.set_frame(frame));
+        if let Some(menu) = &mut prepaint.command_menu {
+            menu.paint(window, cx);
+        }
     }
 }
 

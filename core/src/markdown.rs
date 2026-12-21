@@ -210,6 +210,25 @@ pub fn split_markers(spans: &[Span]) -> Vec<Span> {
     split
 }
 
+pub fn overlay(spans: &[Span], range: &Range<usize>, kind: Kind) -> Vec<Span> {
+    let mut covered = Vec::with_capacity(spans.len() + 2);
+    for span in spans {
+        let start = range.start.clamp(span.start, span.end);
+        let end = range.end.clamp(span.start, span.end);
+        covered.extend(
+            [
+                (span.start, start, span.kind),
+                (start, end, kind),
+                (end, span.end, span.kind),
+            ]
+            .into_iter()
+            .filter(|(start, end, _)| start < end)
+            .map(|(start, end, kind)| Span { start, end, kind }),
+        );
+    }
+    covered
+}
+
 pub fn heading_text(line: &str) -> Option<&str> {
     let level = heading_level(line)?;
     let indent = line.bytes().take_while(|&byte| byte == b' ').count();
@@ -453,6 +472,24 @@ mod tests {
         let mut spans = Vec::new();
         highlight_line(line, &mut spans);
         spans
+    }
+
+    #[test]
+    fn an_overlay_replaces_only_its_range() {
+        let covered = overlay(&spans("uva **7,50**"), &(6..10), Kind::Variable);
+        let pieces: Vec<(usize, usize, Kind)> = covered
+            .iter()
+            .map(|span| (span.start, span.end, span.kind))
+            .collect();
+        assert_eq!(
+            pieces,
+            [
+                (0, 4, Kind::Text),
+                (4, 6, Kind::Bold),
+                (6, 10, Kind::Variable),
+                (10, 12, Kind::Bold),
+            ]
+        );
     }
 
     fn whole(kind: Kind, len: usize) -> Vec<Span> {

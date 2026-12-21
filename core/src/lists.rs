@@ -1,3 +1,4 @@
+use crate::markdown::heading_text;
 use std::ops::Range;
 
 pub const INDENT: &str = "    ";
@@ -8,6 +9,16 @@ pub const CHECKED: char = '☑';
 const BULLET_SHORTCUTS: [&str; 2] = ["* ", "- "];
 const UNCHECKED_SHORTCUTS: [&str; 2] = ["[]", "[ ]"];
 const CHECKED_SHORTCUTS: [&str; 2] = ["[x]", "[X]"];
+const MARKDOWN_ITEMS: [(&str, Marker); 8] = [
+    ("- [ ] ", Marker::Unchecked),
+    ("- [x] ", Marker::Checked),
+    ("- [X] ", Marker::Checked),
+    ("[ ] ", Marker::Unchecked),
+    ("[x] ", Marker::Checked),
+    ("[X] ", Marker::Checked),
+    ("- ", Marker::Bullet),
+    ("* ", Marker::Bullet),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Marker {
@@ -158,6 +169,53 @@ pub fn toggle(line: &str) -> Option<Replacement> {
     Some(item.replaced_by(Item { marker, ..item }))
 }
 
+pub fn empty_checkbox() -> String {
+    Item {
+        indent: 0,
+        marker: Marker::Unchecked,
+    }
+    .prefix()
+}
+
+pub fn as_checkbox(line: &str) -> String {
+    if line.trim().is_empty() || heading_text(line).is_some() {
+        return line.to_owned();
+    }
+    let (marker, content) = split_marker(line);
+    let marker = match marker {
+        Some(Marker::Checked) => Marker::Checked,
+        _ => Marker::Unchecked,
+    };
+    let indent = leading_spaces(line);
+    format!("{}{content}", Item { indent, marker }.prefix())
+}
+
+pub fn as_pasted_checkboxes(text: &str, starts_line: bool) -> String {
+    let mut pasted = String::with_capacity(text.len());
+    for (index, line) in text.split('\n').enumerate() {
+        match index {
+            0 if starts_line => pasted.push_str(&as_checkbox(line)),
+            0 => pasted.push_str(split_marker(line).1),
+            _ => {
+                pasted.push('\n');
+                pasted.push_str(&as_checkbox(line));
+            }
+        }
+    }
+    pasted
+}
+
+fn split_marker(line: &str) -> (Option<Marker>, &str) {
+    if let Some(item) = parse(line) {
+        return (Some(item.marker), &line[item.content_byte()..]);
+    }
+    let rest = &line[leading_spaces(line)..];
+    MARKDOWN_ITEMS
+        .iter()
+        .find_map(|(prefix, marker)| Some((Some(*marker), rest.strip_prefix(prefix)?)))
+        .unwrap_or((None, rest))
+}
+
 fn leading_spaces(line: &str) -> usize {
     line.bytes().take_while(|&byte| byte == b' ').count()
 }
@@ -171,6 +229,31 @@ mod tests {
         let before: String = chars[..replacement.range.start].iter().collect();
         let after: String = chars[replacement.range.end..].iter().collect();
         format!("{before}{}{after}", replacement.text)
+    }
+
+    #[test]
+    fn any_line_becomes_a_checkbox() {
+        for (line, expected) in [
+            ("leite", "☐ leite"),
+            ("• leite", "☐ leite"),
+            ("- leite", "☐ leite"),
+            ("- [x] leite", "☑ leite"),
+            ("    ◦ leite", "    ☐ leite"),
+            ("☑ leite", "☑ leite"),
+            ("# Feira", "# Feira"),
+            ("", ""),
+        ] {
+            assert_eq!(as_checkbox(line), expected);
+        }
+    }
+
+    #[test]
+    fn pasted_lines_become_checkboxes() {
+        assert_eq!(
+            as_pasted_checkboxes("- leite\n- pão\n", false),
+            "leite\n☐ pão\n"
+        );
+        assert_eq!(as_pasted_checkboxes("leite\npão", true), "☐ leite\n☐ pão");
     }
 
     #[test]

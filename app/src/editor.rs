@@ -1,3 +1,4 @@
+use crate::command_menu::CommandMenu;
 use crate::context_menu::{self, Command, MenuContext};
 use crate::element::{self, EditorElement, EditorLayout, Frame, Metrics};
 use crate::history::{Edit, History, Selection};
@@ -7,22 +8,27 @@ use crate::spelling::Spelling;
 use crate::style::EditorStyle;
 use crate::wrap::Row;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, EntityInputHandler, EventEmitter,
+    AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, EntityInputHandler, EventEmitter,
     FocusHandle, Focusable, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     Pixels, Point, ScrollEvent, Subscription, Task, UTF16Selection, Window, actions, div,
     prelude::*, px, size,
 };
 use rustnote_core::buffer::Buffer;
+use rustnote_core::commands::NoteCommand;
 use rustnote_core::find;
 use rustnote_core::lists::{self, Enter, INDENT, Replacement};
 use rustnote_core::markdown::{self, BOLD_MARKER, ITALIC_MARKER, toggle_emphasis};
-use rustnote_core::math::{MathSheet, Outcome, is_math_note};
+use rustnote_core::math::{MathSheet, Outcome};
+use rustnote_core::sum;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 const CONTEXT: &str = "Editor";
+const COMMANDS_CONTEXT: &str = "Editor Commands";
+const COMMANDS_OPEN: &str = "Editor && Commands";
+const COMMAND_MAX_CHARS: usize = 16;
 const BLINK_INTERVAL: Duration = Duration::from_millis(530);
 const LIST_SHORTCUT_MAX_CHARS: usize = 64;
 const LIST_SHORTCUT_TRIGGERS: [&str; 2] = [" ", "]"];
@@ -69,6 +75,10 @@ actions!(
         Redo,
         ToggleBold,
         ToggleItalic,
+        PreviousCommand,
+        NextCommand,
+        RunCommand,
+        DismissCommands,
     ]
 );
 
@@ -119,6 +129,11 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-shift-z", Redo, context),
         KeyBinding::new("cmd-b", ToggleBold, context),
         KeyBinding::new("cmd-i", ToggleItalic, context),
+        KeyBinding::new("up", PreviousCommand, Some(COMMANDS_OPEN)),
+        KeyBinding::new("down", NextCommand, Some(COMMANDS_OPEN)),
+        KeyBinding::new("enter", RunCommand, Some(COMMANDS_OPEN)),
+        KeyBinding::new("tab", RunCommand, Some(COMMANDS_OPEN)),
+        KeyBinding::new("escape", DismissCommands, Some(COMMANDS_OPEN)),
     ]
 }
 
@@ -153,7 +168,9 @@ pub struct Editor {
     is_selecting: bool,
     frame: Option<Frame>,
     revision: u64,
-    is_math: bool,
+    command: Option<NoteCommand>,
+    total: Option<String>,
+    command_menu: CommandMenu,
     scroll_limit: Option<(ScrollLimitKey, Row, Pixels)>,
     math: MathSheet,
     spelling: Spelling,
@@ -199,7 +216,9 @@ impl Editor {
             is_selecting: false,
             frame: None,
             revision: 0,
-            is_math: false,
+            command: None,
+            total: None,
+            command_menu: CommandMenu::default(),
             scroll_limit: None,
             math: MathSheet::new(),
             spelling: Spelling::new(),
@@ -214,12 +233,23 @@ impl Editor {
         self.cursor_visible
     }
 
-    pub fn math_result(&self, line: usize) -> Option<&str> {
-        self.math.result(line)
+    pub fn result(&self, line: usize) -> Option<&str> {
+        match line {
+            0 => self.total.as_deref(),
+            _ => self.math.result(line),
+        }
+    }
+
+    pub fn command(&self) -> Option<NoteCommand> {
+        self.command
     }
 
     pub fn is_math(&self) -> bool {
-        self.is_math
+        self.command == Some(NoteCommand::Math)
+    }
+
+    pub fn command_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.command_menu.render(&self.style, cx)
     }
 
     pub fn revision(&self) -> u64 {
@@ -316,8 +346,15 @@ impl Editor {
         }
     }
 
-    fn refresh_math(&mut self) {
-        self.is_math = is_math_note(&self.buffer);
+    fn refresh_results(&mut self) {
+        self.command = NoteCommand::of(&self.buffer);
+        self.total = match self.command {
+            Some(NoteCommand::Sum) => {
+                let lines = 1..self.buffer.len_lines();
+                sum::total(lines.filter_map(|line| self.buffer.line_string(line)))
+            }
+            _ => None,
+        };
         match self.math.update(&self.buffer, &NEVER_CANCELLED) {
             Outcome::Complete => {}
             Outcome::Cancelled => unreachable!("math is never cancelled here"),
@@ -360,9 +397,9 @@ impl Editor {
     }
 
     pub fn set_style(&mut self, style: EditorStyle, cx: &mut Context<Self>) {
+        self.reveal_cursor |= self.style.font_size != style.font_size;
         self.style = style;
         self.goal_column = None;
-        self.reveal_cursor = true;
         cx.notify();
     }
 
@@ -395,7 +432,8 @@ impl Editor {
         self.scroll_anchor = Row::default();
         self.scroll_offset = px(0.);
         self.frame = None;
-        self.refresh_math();
+        self.command_menu.close();
+        self.refresh_results();
         self.refresh_search();
         self.revision += 1;
         cx.notify();
@@ -495,12 +533,64 @@ impl Editor {
         self.history.record(edit, Instant::now());
         self.selection = after;
         self.edited(window, cx);
+        self.command_menu.typed(self.typed_command().as_deref());
+    }
+
+    fn typed_command(&self) -> Option<String> {
+        if !self.selection.is_empty() {
+            return None;
+        }
+        let head = self.selection.head;
+        let line = self.buffer.char_to_line(head);
+        let column = head - self.buffer.line_to_char(line);
+        let fits = column <= COMMAND_MAX_CHARS && self.buffer.line_len_chars(line) == Some(column);
+        fits.then(|| self.buffer.line_string(line)).flatten()
+    }
+
+    fn previous_command(&mut self, _: &PreviousCommand, _: &mut Window, cx: &mut Context<Self>) {
+        self.command_menu.select_previous();
+        cx.notify();
+    }
+
+    fn next_command(&mut self, _: &NextCommand, _: &mut Window, cx: &mut Context<Self>) {
+        self.command_menu.select_next();
+        cx.notify();
+    }
+
+    fn dismiss_commands(&mut self, _: &DismissCommands, _: &mut Window, cx: &mut Context<Self>) {
+        self.command_menu.dismiss();
+        cx.notify();
+    }
+
+    fn run_command(&mut self, _: &RunCommand, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(command) = self.command_menu.selected() {
+            self.apply_command(command, window, cx);
+        }
+    }
+
+    pub fn apply_command(
+        &mut self,
+        command: NoteCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let line = self.buffer.char_to_line(self.selection.head);
+        let applied = command.apply(&self.buffer.to_string(), line);
+        self.history.seal();
+        self.replace_and_select(
+            0..self.buffer.len_chars(),
+            &applied.text,
+            Selection::caret(applied.caret),
+            window,
+            cx,
+        );
+        self.history.seal();
     }
 
     fn edited(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.goal_column = None;
         self.reveal_cursor = true;
-        self.refresh_math();
+        self.refresh_results();
         self.refresh_search();
         self.revision += 1;
         self.restart_blink(window, cx);
@@ -513,6 +603,7 @@ impl Editor {
         self.selection = selection;
         self.goal_column = None;
         self.reveal_cursor = true;
+        self.command_menu.close();
         self.history.seal();
         self.restart_blink(window, cx);
         window.notify_text_selection_changed(&self.focus_handle);
@@ -633,10 +724,17 @@ impl Editor {
         let range = self.selection.range();
         let line = self.buffer.char_to_line(range.start);
         let column = range.start - self.buffer.line_to_char(line);
-        let enter = self
-            .list_line(line)
-            .and_then(|text| lists::enter(&text, column));
-        match enter {
+        let text = self.list_line(line);
+        let starts_item = self.command == Some(NoteCommand::List)
+            && column > 0
+            && text
+                .as_ref()
+                .is_some_and(|text| !text.trim().is_empty() && lists::parse(text).is_none());
+        match text.and_then(|text| lists::enter(&text, column)) {
+            None if starts_item => {
+                let item = format!("\n{}", lists::empty_checkbox());
+                self.replace(range, &item, window, cx)
+            }
             Some(Enter::Continue(prefix)) => {
                 self.replace(range, &format!("\n{prefix}"), window, cx)
             }
@@ -719,6 +817,7 @@ impl Editor {
     fn toggle_checkbox(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(replacement) = self.list_line(line).and_then(|text| lists::toggle(&text)) {
             self.replace_in_line(line, replacement, window, cx);
+            self.reveal_cursor = false;
         }
     }
 
@@ -953,8 +1052,17 @@ impl Editor {
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let range = self.selection.range();
+            let becomes_items = self.command == Some(NoteCommand::List) && text.contains('\n');
+            let text = match becomes_items {
+                true => {
+                    let starts_line = motion::column(&self.buffer, range.start) == 0;
+                    lists::as_pasted_checkboxes(&text, starts_line)
+                }
+                false => text,
+            };
             self.history.seal();
-            self.replace(self.selection.range(), &text, window, cx);
+            self.replace(range, &text, window, cx);
             self.history.seal();
         }
     }
@@ -982,6 +1090,7 @@ impl Editor {
         edit.apply_to(&mut self.buffer);
         self.selection = edit.after;
         self.marked = None;
+        self.command_menu.close();
         self.edited(window, cx);
     }
 
@@ -1191,6 +1300,11 @@ impl EntityInputHandler for Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(command) = self.command_menu.numbered(text) {
+            self.marked = None;
+            self.apply_command(command, window, cx);
+            return;
+        }
         let range = self.input_range(range_utf16);
         self.marked = None;
         match self.list_shortcut(&range, text) {
@@ -1285,7 +1399,10 @@ impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
-            .key_context(CONTEXT)
+            .key_context(match self.command_menu.is_open() {
+                true => COMMANDS_CONTEXT,
+                false => CONTEXT,
+            })
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
@@ -1323,6 +1440,10 @@ impl Render for Editor {
             .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::toggle_bold))
             .on_action(cx.listener(Self::toggle_italic))
+            .on_action(cx.listener(Self::previous_command))
+            .on_action(cx.listener(Self::next_command))
+            .on_action(cx.listener(Self::run_command))
+            .on_action(cx.listener(Self::dismiss_commands))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))

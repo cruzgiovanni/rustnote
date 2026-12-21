@@ -11,6 +11,7 @@ use gpui::{
     prelude::*, px,
 };
 use rustnote_core::buffer::Buffer;
+use rustnote_core::commands::NoteCommand;
 use rustnote_core::export::{ExportFormat, export};
 use rustnote_core::keymap::{Action, Keymap};
 use rustnote_core::settings::FontSize;
@@ -1030,6 +1031,7 @@ fn now_ms() -> u128 {
 fn export_name(buffer: &Buffer) -> String {
     let first_line = (0..buffer.len_lines())
         .filter_map(|index| buffer.line_string(index))
+        .filter(|line| NoteCommand::parse(line).is_none())
         .map(|line| line.trim().trim_start_matches('#').trim().to_owned())
         .find(|line| !line.is_empty());
     let name: String = first_line
@@ -1069,6 +1071,10 @@ mod tests {
         assert_eq!(
             export_name(&Buffer::from_text("\n# Groceries\nmilk")),
             "Groceries"
+        );
+        assert_eq!(
+            export_name(&Buffer::from_text("/math\n# Rent\n1 + 1 =")),
+            "Rent"
         );
         assert_eq!(export_name(&Buffer::from_text("a/b: c")), "a-b- c");
         assert_eq!(export_name(&Buffer::from_text("  \n#\n")), UNTITLED);

@@ -1,4 +1,5 @@
 use crate::buffer::Buffer;
+use crate::commands::NoteCommand;
 use crate::markdown::{Kind, Span};
 use fend_core::{Context, Interrupt};
 use std::borrow::Cow;
@@ -7,7 +8,6 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-pub const MATH_COMMAND: &str = "/math";
 pub const RESULT_MARKER: char = '=';
 
 const ASSIGNMENT_MARKERS: [char; 2] = ['=', ':'];
@@ -21,12 +21,6 @@ const OPERATORS: &[u8] = b"+*/^=%";
 pub enum Outcome {
     Complete,
     Cancelled,
-}
-
-pub fn is_math_note(buffer: &Buffer) -> bool {
-    buffer
-        .line_string(0)
-        .is_some_and(|first| first.trim() == MATH_COMMAND)
 }
 
 #[derive(Default)]
@@ -56,7 +50,7 @@ impl MathSheet {
     }
 
     pub fn update(&mut self, buffer: &Buffer, cancel: &AtomicBool) -> Outcome {
-        if !is_math_note(buffer) {
+        if NoteCommand::of(buffer) != Some(NoteCommand::Math) {
             *self = Self::default();
             return Outcome::Complete;
         }
@@ -173,26 +167,19 @@ impl Interrupt for Interruption<'_> {
     }
 }
 
-pub fn highlight(text: &str, line: usize, variables: &HashSet<String>, out: &mut Vec<Span>) {
-    out.clear();
-    if line == 0 {
-        let start = text.len() - text.trim_start().len();
-        let end = text.trim_end().len().max(start);
-        push_span(out, 0, start, Kind::Text);
-        push_span(out, start, end, Kind::Command);
-        push_span(out, end, text.len(), Kind::Text);
-        return;
-    }
+pub fn highlight(text: &str, variables: &HashSet<String>) -> Vec<Span> {
+    let mut out = Vec::new();
     let mut text_start = 0;
     for (start, name) in identifiers(text) {
         if variables.contains(name) {
             let end = start + name.len();
-            push_span(out, text_start, start, Kind::Text);
-            push_span(out, start, end, Kind::Variable);
+            push_span(&mut out, text_start, start, Kind::Text);
+            push_span(&mut out, start, end, Kind::Variable);
             text_start = end;
         }
     }
-    push_span(out, text_start, text.len(), Kind::Text);
+    push_span(&mut out, text_start, text.len(), Kind::Text);
+    out
 }
 
 fn push_span(out: &mut Vec<Span>, start: usize, end: usize, kind: Kind) {
@@ -288,15 +275,6 @@ mod tests {
     }
 
     #[test]
-    fn recognizes_math_notes() {
-        assert!(is_math_note(&Buffer::from_text("/math\n1 + 1")));
-        assert!(is_math_note(&Buffer::from_text("  /math  \n1 + 1")));
-        assert!(!is_math_note(&Buffer::from_text("1 + 1\n/math")));
-        assert!(!is_math_note(&Buffer::from_text("/mathematica")));
-        assert!(!is_math_note(&Buffer::new()));
-    }
-
-    #[test]
     fn simple_calculations() {
         assert_eq!(
             evaluate("/math\n1 + 1 =\n2 * 3="),
@@ -339,26 +317,15 @@ mod tests {
     }
 
     #[test]
-    fn highlighting_marks_the_command_and_variables() {
+    fn highlighting_marks_the_variables() {
         let variables: HashSet<String> = ["banana".to_owned(), "maçã".to_owned()].into();
-        let kinds = |text: &'static str, line: usize| -> Vec<(Kind, &'static str)> {
-            let mut spans = Vec::new();
-            highlight(text, line, &variables, &mut spans);
-            spans
-                .iter()
-                .map(|span| (span.kind, &text[span.start..span.end]))
-                .collect()
-        };
+        let text = "banana + maçã + bananas =";
+        let kinds: Vec<(Kind, &str)> = highlight(text, &variables)
+            .iter()
+            .map(|span| (span.kind, &text[span.start..span.end]))
+            .collect();
         assert_eq!(
-            kinds(" /math ", 0),
-            [
-                (Kind::Text, " "),
-                (Kind::Command, "/math"),
-                (Kind::Text, " ")
-            ]
-        );
-        assert_eq!(
-            kinds("banana + maçã + bananas =", 3),
+            kinds,
             [
                 (Kind::Variable, "banana"),
                 (Kind::Text, " + "),

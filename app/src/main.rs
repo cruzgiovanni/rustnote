@@ -1,4 +1,5 @@
 mod app_menu;
+mod command_menu;
 mod context_menu;
 mod dates;
 mod editor;
