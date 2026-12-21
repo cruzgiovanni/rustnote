@@ -3,11 +3,12 @@ use crate::search_field::{SearchEvent, SearchField};
 use crate::style::{FONT_FAMILY, Palette, SYSTEM_FONT};
 use gpui::{
     App, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, KeyBinding,
-    PathBuilder, Pixels, Point, ScrollHandle, SharedString, Subscription, Window, actions, canvas,
-    div, point, prelude::*, px,
+    PathBuilder, Pixels, Point, ScrollStrategy, SharedString, Subscription,
+    UniformListScrollHandle, Window, actions, canvas, div, point, prelude::*, px, uniform_list,
 };
 use rustnote_core::store::Store;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
 
 const CONTEXT: &str = "NoteList";
@@ -123,7 +124,7 @@ pub struct NoteList {
     now_ms: u128,
     palette: Palette,
     search: Entity<SearchField>,
-    scroll: ScrollHandle,
+    scroll: UniformListScrollHandle,
     _search_events: Subscription,
 }
 
@@ -160,8 +161,8 @@ impl NoteList {
         let selected = selected_id
             .and_then(|id| cards.iter().position(|card| card.id == id))
             .unwrap_or(0);
-        let scroll = ScrollHandle::new();
-        scroll.scroll_to_item(selected / columns);
+        let scroll = UniformListScrollHandle::new();
+        scroll.scroll_to_item(selected / columns, ScrollStrategy::Nearest);
         let search = cx.new(|cx| SearchField::new(palette, cx));
         let search_events = cx.subscribe(&search, |this, _, event, cx| match event {
             SearchEvent::Changed => this.filter(cx),
@@ -207,28 +208,28 @@ impl NoteList {
         self.cards.retain(|card| card.id != id);
         self.previews.remove(id);
         self.searchable.remove(id);
-        self.rebuild(kept, cx);
+        self.rebuild(kept, self.selected, cx);
     }
 
     pub fn set_cards(&mut self, cards: Vec<Card>, cx: &mut Context<Self>) {
         let kept = self.selected_id().map(str::to_owned);
         self.cards = cards;
-        self.rebuild(kept, cx);
+        self.rebuild(kept, self.selected, cx);
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.cards.clear();
         self.previews.clear();
         self.searchable.clear();
-        self.rebuild(None, cx);
+        self.rebuild(None, 0, cx);
     }
 
     fn filter(&mut self, cx: &mut Context<Self>) {
         let kept = self.selected_id().map(str::to_owned);
-        self.rebuild(kept, cx);
+        self.rebuild(kept, 0, cx);
     }
 
-    fn rebuild(&mut self, kept: Option<String>, cx: &mut Context<Self>) {
+    fn rebuild(&mut self, kept: Option<String>, fallback: usize, cx: &mut Context<Self>) {
         let query = self.search.read(cx).text().trim().to_lowercase();
         self.visible = (0..self.cards.len())
             .filter(|&index| query.is_empty() || self.matches(index, &query))
@@ -238,8 +239,9 @@ impl NoteList {
                 .iter()
                 .position(|&index| self.cards[index].id == id)
         });
-        self.selected = reselected(position, self.selected, self.visible.len());
-        self.scroll.scroll_to_item(self.selected / self.columns);
+        self.selected = reselected(position, fallback, self.visible.len());
+        self.scroll
+            .scroll_to_item(self.selected / self.columns, ScrollStrategy::Nearest);
         cx.notify();
     }
 
@@ -278,7 +280,8 @@ impl NoteList {
         match moved(self.selected, self.visible.len(), self.columns, direction) {
             Some(index) => {
                 self.selected = index;
-                self.scroll.scroll_to_item(index / self.columns);
+                self.scroll
+                    .scroll_to_item(index / self.columns, ScrollStrategy::Nearest);
                 cx.notify();
             }
             None => window.play_system_bell(),
@@ -350,13 +353,16 @@ impl NoteList {
     fn row(&mut self, row: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let start = row * self.columns;
         let end = (start + self.columns).min(self.visible.len());
-        div()
-            .flex_none()
-            .h(px(CARD_HEIGHT + GAP))
-            .pb(px(GAP))
-            .flex()
-            .gap(px(GAP))
-            .children((start..end).map(|position| self.card(position, cx)))
+        div().w_full().flex().justify_center().child(
+            div()
+                .flex_none()
+                .w(px(grid_width(self.columns)))
+                .h(px(CARD_HEIGHT + GAP))
+                .pb(px(GAP))
+                .flex()
+                .gap(px(GAP))
+                .children((start..end).map(|position| self.card(position, cx))),
+        )
     }
 
     fn card(&mut self, position: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -616,20 +622,16 @@ impl Render for NoteList {
         let grid = if self.visible.is_empty() {
             self.empty_state().into_any_element()
         } else {
-            div()
-                .id("cards")
-                .size_full()
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .child(
-                    div()
-                        .w(grid_width)
-                        .mx_auto()
-                        .flex()
-                        .flex_col()
-                        .children((0..rows).map(|row| self.row(row, cx))),
-                )
-                .into_any_element()
+            uniform_list(
+                "cards",
+                rows,
+                cx.processor(|this, visible: Range<usize>, _, cx| {
+                    visible.map(|row| this.row(row, cx)).collect::<Vec<_>>()
+                }),
+            )
+            .size_full()
+            .track_scroll(&self.scroll)
+            .into_any_element()
         };
         let footer = (self.kind == ListKind::Trash).then(|| self.trash_footer(grid_width, cx));
         div()
@@ -748,8 +750,8 @@ fn moved(selected: usize, count: usize, columns: usize, direction: Direction) ->
     }
 }
 
-fn reselected(kept: Option<usize>, previous: usize, count: usize) -> usize {
-    kept.unwrap_or(previous).min(count.saturating_sub(1))
+fn reselected(kept: Option<usize>, fallback: usize, count: usize) -> usize {
+    kept.unwrap_or(fallback).min(count.saturating_sub(1))
 }
 
 fn preview_lines(text: &str) -> Vec<String> {
