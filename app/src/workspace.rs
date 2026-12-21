@@ -95,35 +95,41 @@ pub struct Library {
     current: usize,
     first_text: String,
     state: State,
-    state_problem: Option<String>,
+    problems: Vec<String>,
 }
 
 impl Library {
     pub fn open(store: Store) -> io::Result<Self> {
-        let (state, state_problem) = match State::load(&State::path_in(store.root())) {
-            Ok(state) => (state, None),
-            Err(error) => (
-                State::default(),
-                Some(format!("could not read the saved window state: {error}")),
-            ),
-        };
+        let mut problems = Vec::new();
+        let state = State::load(&State::path_in(store.root())).unwrap_or_else(|error| {
+            problems.push(format!("could not read the saved window state: {error}"));
+            State::default()
+        });
         let mut notes = ordered_ids(store.list()?, &state);
         if notes.is_empty() {
             notes.push(store.create()?);
         }
-        let current = state
+        let last = state
             .last_note
             .as_ref()
             .and_then(|last| notes.iter().position(|note| note == last))
             .unwrap_or(0);
-        let first_text = store.read(&notes[current])?;
+        let (readable, unreadable) = store.first_readable(&notes, last);
+        problems.extend(unreadable);
+        let (current, first_text) = match readable {
+            Some(found) => found,
+            None => {
+                notes.insert(0, store.create()?);
+                (0, String::new())
+            }
+        };
         Ok(Self {
             store,
             notes,
             current,
             first_text,
             state,
-            state_problem,
+            problems,
         })
     }
 }
@@ -131,6 +137,16 @@ impl Library {
 fn ordered_ids(mut entries: Vec<NoteMeta>, state: &State) -> Vec<String> {
     state.pinned_first(&mut entries, |note| &note.id);
     entries.into_iter().map(|note| note.id).collect()
+}
+
+fn keeping_open_note(mut listed: Vec<String>, open: &str) -> (Vec<String>, usize) {
+    match listed.iter().position(|note| note == open) {
+        Some(index) => (listed, index),
+        None => {
+            listed.insert(0, open.to_owned());
+            (listed, 0)
+        }
+    }
 }
 
 struct Panel {
@@ -143,8 +159,13 @@ struct FindBar {
     _events: Subscription,
 }
 
+struct Deleted {
+    id: String,
+    pinned: bool,
+}
+
 struct Toast {
-    restorable: Option<String>,
+    restorable: Option<Deleted>,
     _dismiss: Task<()>,
 }
 
@@ -162,7 +183,7 @@ pub struct Workspace {
     error: Option<String>,
     dirty: bool,
     pending_save: Option<Task<()>>,
-    _subscriptions: [Subscription; 4],
+    _subscriptions: [Subscription; 5],
 }
 
 impl Workspace {
@@ -195,7 +216,12 @@ impl Workspace {
         let appearance = cx.observe_window_appearance(window, |_, window, cx| {
             preferences::set_appearance(window.appearance(), cx);
         });
-        let mut workspace = Self {
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() && this.panel.is_none() {
+                this.purge_or_report(cx);
+            }
+        });
+        Self {
             store: Rc::new(library.store),
             notes: library.notes,
             current: library.current,
@@ -205,17 +231,12 @@ impl Workspace {
             toast: None,
             state: library.state,
             palette: style.palette,
-            problems: problems.into_iter().chain(library.state_problem).collect(),
-            error: None,
+            problems,
+            error: (!library.problems.is_empty()).then(|| library.problems.join("\n")),
             dirty: false,
             pending_save: None,
-            _subscriptions: [edited, quitting, restyle, appearance],
-        };
-        workspace.error = workspace
-            .purge_expired(cx)
-            .err()
-            .map(|error| format!("could not clean up the trash: {error}"));
-        workspace
+            _subscriptions: [edited, quitting, restyle, appearance, activation],
+        }
     }
 
     fn apply_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -303,14 +324,15 @@ impl Workspace {
         Ok(())
     }
 
+    fn purge_or_report(&mut self, cx: &mut Context<Self>) {
+        if let Err(error) = self.purge_expired(cx) {
+            self.report(format!("could not clean up the trash: {error}"), cx);
+        }
+    }
+
     fn reload_notes(&mut self) -> io::Result<()> {
-        let notes = ordered_ids(self.store.list()?, &self.state);
-        let current_id = &self.notes[self.current];
-        self.current = notes
-            .iter()
-            .position(|note| note == current_id)
-            .unwrap_or(0);
-        self.notes = notes;
+        let listed = ordered_ids(self.store.list()?, &self.state);
+        (self.notes, self.current) = keeping_open_note(listed, &self.notes[self.current]);
         Ok(())
     }
 
@@ -513,14 +535,18 @@ impl Workspace {
         if let Some(panel) = &self.panel {
             panel.list.update(cx, |list, cx| list.remove(id, cx));
         }
+        let deleted = Deleted {
+            id: id.to_owned(),
+            pinned: self.state.is_pinned(id),
+        };
         self.state.set_pinned(id, false);
         self.remember_or_report(cx);
         let went_to_trash = !cx.global::<Preferences>().settings().delete_immediately;
-        self.show_toast(went_to_trash.then(|| id.to_owned()), cx);
+        self.show_toast(went_to_trash.then_some(deleted), cx);
         cx.notify();
     }
 
-    fn show_toast(&mut self, restorable: Option<String>, cx: &mut Context<Self>) {
+    fn show_toast(&mut self, restorable: Option<Deleted>, cx: &mut Context<Self>) {
         let dismiss = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(TOAST_DURATION).await;
             if let Some(this) = this.upgrade() {
@@ -537,10 +563,15 @@ impl Workspace {
     }
 
     fn undo_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.toast.take().and_then(|toast| toast.restorable) else {
+        let Some(Deleted { id, pinned }) = self.toast.take().and_then(|toast| toast.restorable)
+        else {
             return;
         };
-        match self.store.restore(&id).and_then(|()| self.reload_notes()) {
+        let restored = self.store.restore(&id).and_then(|()| {
+            self.state.set_pinned(&id, pinned);
+            self.reload_notes()
+        });
+        match restored {
             Ok(()) => self.open(&id, window, cx),
             Err(error) => self.report(format!("could not bring that note back: {error}"), cx),
         }
@@ -647,6 +678,11 @@ impl Workspace {
             Some((next_id, text))
         };
         let immediately = cx.global::<Preferences>().settings().delete_immediately;
+        if is_current && !immediately {
+            self.save(cx).map_err(|error| {
+                format!("could not save this note before deleting it, so it was kept: {error}")
+            })?;
+        }
         let deleted = if immediately {
             self.store.delete(id)
         } else {
@@ -709,6 +745,9 @@ impl Workspace {
             this.handle_list_event(list.clone(), event, window, cx);
         });
         window.focus(&list.focus_handle(cx), cx);
+        if kind == ListKind::Trash {
+            self.toast = None;
+        }
         self.panel = Some(Panel {
             list,
             _events: events,
@@ -719,12 +758,8 @@ impl Workspace {
     fn notes_content(&mut self) -> io::Result<ListContent> {
         let mut entries = self.store.list()?;
         self.state.pinned_first(&mut entries, |note| &note.id);
-        let current_id = &self.notes[self.current];
-        self.current = entries
-            .iter()
-            .position(|note| &note.id == current_id)
-            .unwrap_or(0);
-        self.notes = entries.iter().map(|note| note.id.clone()).collect();
+        let listed = entries.iter().map(|note| note.id.clone()).collect();
+        (self.notes, self.current) = keeping_open_note(listed, &self.notes[self.current]);
         Ok(ListContent {
             kind: ListKind::Notes,
             selected_id: Some(self.notes[self.current].clone()),
@@ -1018,6 +1053,16 @@ fn export_name(buffer: &Buffer) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_note_whose_file_vanished_stays_the_open_note() {
+        let listed = || vec!["a".to_owned(), "b".to_owned()];
+        assert_eq!(keeping_open_note(listed(), "b"), (listed(), 1));
+        let (notes, current) = keeping_open_note(listed(), "gone");
+        assert_eq!(notes[current], "gone");
+        assert_eq!(notes.len(), 3);
+        assert_eq!(keeping_open_note(Vec::new(), "gone").0, ["gone"]);
+    }
 
     #[test]
     fn export_names_come_from_the_first_line_with_text() {

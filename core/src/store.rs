@@ -8,9 +8,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const EXTENSION: &str = "md";
 const NOTES_DIR: &str = "notes";
 const TRASH_DIR: &str = "trash";
-const TITLE_PROBE_BYTES: u64 = 512;
-const TITLE_MAX_CHARS: usize = 80;
-const UNTITLED: &str = "Untitled";
 const MAX_ID_LEN: usize = 64;
 const ID_ATTEMPTS: u32 = 1000;
 
@@ -22,17 +19,13 @@ const DATA_SUBDIR: &str = ".local/share/rustnote";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoteMeta {
     pub id: String,
-    pub title: String,
     pub modified_ms: u128,
-    pub bytes: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrashedNote {
     pub id: String,
-    pub title: String,
     pub trashed_ms: u128,
-    pub bytes: u64,
 }
 
 struct TrashEntry {
@@ -94,6 +87,25 @@ impl Store {
         fs::read_to_string(self.note_path(id)?)
     }
 
+    pub fn first_readable(
+        &self,
+        ids: &[String],
+        preferred: usize,
+    ) -> (Option<(usize, String)>, Vec<String>) {
+        let mut problems = Vec::new();
+        let others = (0..ids.len()).filter(|&index| index != preferred);
+        for index in std::iter::once(preferred).chain(others) {
+            match self.read(&ids[index]) {
+                Ok(text) => return (Some((index, text)), problems),
+                Err(error) => problems.push(format!(
+                    "could not open {}.{EXTENSION}: {error}",
+                    ids[index]
+                )),
+            }
+        }
+        (None, problems)
+    }
+
     pub fn read_head(&self, id: &str, max_bytes: u64) -> io::Result<String> {
         read_text_head(&self.note_path(id)?, max_bytes)
     }
@@ -131,12 +143,14 @@ impl Store {
             let Some(id) = note_id(&path) else {
                 continue;
             };
-            let metadata = fs::metadata(&path)?;
+            let metadata = match fs::metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
             notes.push(NoteMeta {
                 id,
-                title: read_title(&path),
                 modified_ms: metadata.modified().map_or(0, epoch_ms),
-                bytes: metadata.len(),
             });
         }
         notes.sort_by(|left, right| {
@@ -153,15 +167,14 @@ impl Store {
     }
 
     pub fn trashed_notes(&self) -> io::Result<Vec<TrashedNote>> {
-        let mut notes = Vec::new();
-        for entry in self.trash_entries()? {
-            notes.push(TrashedNote {
-                title: read_title(&entry.path),
-                bytes: fs::metadata(&entry.path)?.len(),
-                trashed_ms: entry.trashed_ms,
+        let mut notes: Vec<TrashedNote> = self
+            .trash_entries()?
+            .into_iter()
+            .map(|entry| TrashedNote {
                 id: entry.id,
-            });
-        }
+                trashed_ms: entry.trashed_ms,
+            })
+            .collect();
         notes.sort_by_key(|note| Reverse(note.trashed_ms));
         Ok(notes)
     }
@@ -311,27 +324,6 @@ fn read_head(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     Ok(head)
 }
 
-fn read_title(path: &Path) -> String {
-    let head = read_head(path, TITLE_PROBE_BYTES).unwrap_or_default();
-    title_from(&String::from_utf8_lossy(&head))
-}
-
-fn is_slash_command(line: &str) -> bool {
-    line.starts_with('/') && !line.contains(' ')
-}
-
-fn title_from(head: &str) -> String {
-    head.lines()
-        .map(str::trim)
-        .filter(|line| !is_slash_command(line))
-        .map(|line| line.trim_start_matches('#').trim())
-        .find(|line| !line.is_empty())
-        .map_or_else(
-            || UNTITLED.to_owned(),
-            |line| line.chars().take(TITLE_MAX_CHARS).collect(),
-        )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,20 +369,6 @@ mod tests {
             .into_iter()
             .map(|note| note.id)
             .collect()
-    }
-
-    #[test]
-    fn title_comes_from_the_first_line_with_text() {
-        assert_eq!(title_from("# Contas do mês\nresto"), "Contas do mês");
-        assert_eq!(title_from("/math\n\n## Mercado\n1 + 1"), "Mercado");
-        assert_eq!(title_from("texto direto"), "texto direto");
-        assert_eq!(title_from(""), UNTITLED);
-        assert_eq!(title_from("/math\n"), UNTITLED);
-        assert_eq!(title_from("###\n"), UNTITLED);
-        assert_eq!(
-            title_from(&"a".repeat(300)).chars().count(),
-            TITLE_MAX_CHARS
-        );
     }
 
     #[test]
@@ -475,21 +453,36 @@ mod tests {
     }
 
     #[test]
-    fn lists_newest_first_with_titles() {
+    fn one_unreadable_note_does_not_hide_the_others() {
+        let (_root, store) = open_store();
+        let fine = note(&store, "tudo bem");
+        let broken = store.create().unwrap();
+        fs::write(store.notes_dir().join(format!("{broken}.md")), b"\xFF").unwrap();
+        let ids = [broken.clone(), fine];
+        let (opened, problems) = store.first_readable(&ids, 0);
+        assert_eq!(opened, Some((1, "tudo bem".to_owned())));
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains(&broken), "{}", problems[0]);
+        let (opened, _) = store.first_readable(&ids[..1], 0);
+        assert_eq!(opened, None);
+    }
+
+    #[test]
+    fn a_dangling_link_does_not_break_the_list() {
+        let (_root, store) = open_store();
+        let kept = note(&store, "aqui");
+        let link = store.notes_dir().join("n1.md");
+        std::os::unix::fs::symlink(store.notes_dir().join("gone.md"), link).unwrap();
+        assert_eq!(listed_ids(&store), [kept]);
+    }
+
+    #[test]
+    fn lists_newest_first() {
         let (_root, store) = open_store();
         let older = note(&store, "# Primeira");
         sleep(Duration::from_millis(20));
         let newer = note(&store, "/math\n# Segunda\n1 + 1");
-        let notes = store.list().unwrap();
-        assert_eq!(notes.len(), 2);
-        assert_eq!(
-            (notes[0].id.as_str(), notes[0].title.as_str()),
-            (newer.as_str(), "Segunda")
-        );
-        assert_eq!(
-            (notes[1].id.as_str(), notes[1].title.as_str()),
-            (older.as_str(), "Primeira")
-        );
+        assert_eq!(listed_ids(&store), [newer, older]);
     }
 
     #[test]
@@ -532,12 +525,7 @@ mod tests {
 
         store.move_to_trash(&trashed).unwrap();
         assert_eq!(listed_ids(&store), std::slice::from_ref(&kept));
-        let in_trash = store.trashed_notes().unwrap();
-        assert_eq!(in_trash.len(), 1);
-        assert_eq!(
-            (in_trash[0].id.as_str(), in_trash[0].title.as_str()),
-            (trashed.as_str(), "Gone for now")
-        );
+        assert_eq!(trashed_ids(&store), std::slice::from_ref(&trashed));
 
         store.restore(&trashed).unwrap();
         assert_eq!(store.read(&trashed).unwrap(), "# Gone for now\nbody");
