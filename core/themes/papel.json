@@ -1,0 +1,12 @@
+{
+  "name": "papel",
+  "background": "#FBFBFA",
+  "text": "#37352F",
+  "h1": "#9A5B2E",
+  "h2": "#4A7766",
+  "h3": "#6B5A8A",
+  "muted": "#8A8984",
+  "cursor": "#37352F",
+  "selection": "#D3E3F6",
+  "result": "#6F6E69"
+}

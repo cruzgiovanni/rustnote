@@ -1,0 +1,12 @@
+{
+  "name": "noite",
+  "background": "#1C1F26",
+  "text": "#C9CED8",
+  "h1": "#D3A872",
+  "h2": "#86B3A4",
+  "h3": "#A89BCB",
+  "muted": "#7C8391",
+  "cursor": "#C9CED8",
+  "selection": "#354763",
+  "result": "#9199A8"
+}

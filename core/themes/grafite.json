@@ -1,0 +1,12 @@
+{
+  "name": "grafite",
+  "background": "#191919",
+  "text": "#D4D4D4",
+  "h1": "#D0A47C",
+  "h2": "#8FB8A6",
+  "h3": "#B0A2D0",
+  "muted": "#8A8A8A",
+  "cursor": "#D4D4D4",
+  "selection": "#34465E",
+  "result": "#A0A0A0"
+}

@@ -1,0 +1,15 @@
+[package]
+name = "rustnote_core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "rustnote core: rope text buffer, color-only markdown, JSON themes and keymaps, file-backed notes and a /math mode"
+
+[dependencies]
+ropey = { version = "1", default-features = false, features = ["simd"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+fend-core = "1"
+
+[dev-dependencies]
+tempfile = "3"

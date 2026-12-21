@@ -1,0 +1,79 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Check that the tag matches the app version
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' app/Cargo.toml | head -n 1)"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match version $version in app/Cargo.toml" >&2
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Select Xcode 26
+        run: sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -n 1)"
+
+      - name: Install Rust
+        run: rustup update stable && rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Bundle the universal app
+        run: scripts/bundle.sh
+
+      - name: Package
+        run: |
+          ditto -c -k --keepParent target/release/Rustnote.app Rustnote.zip
+          echo "SHA256=$(shasum -a 256 Rustnote.zip | cut -d ' ' -f 1)" >> "$GITHUB_ENV"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" Rustnote.zip --title "Rustnote $VERSION" --generate-notes
+
+      - name: Update the Homebrew cask
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout main
+          mkdir -p Casks
+          cat > Casks/rustnote.rb <<EOF
+          cask "rustnote" do
+            version "$VERSION"
+            sha256 "$SHA256"
+
+            url "https://github.com/cruzgiovanni/rustnote/releases/download/v#{version}/Rustnote.zip"
+            name "Rustnote"
+            desc "Quick notepad that stays out of the way"
+            homepage "https://github.com/cruzgiovanni/rustnote"
+
+            depends_on macos: ">= :big_sur"
+
+            app "Rustnote.app"
+
+            postflight do
+              system_command "/usr/bin/xattr",
+                             args: ["-dr", "com.apple.quarantine", "#{appdir}/Rustnote.app"]
+            end
+          end
+          EOF
+          git add Casks/rustnote.rb
+          git commit -m "chore(release): update the cask to $VERSION"
+          git push origin main

@@ -1,0 +1,621 @@
+use crate::files::write_atomically;
+use std::cmp::Reverse;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const EXTENSION: &str = "md";
+const NOTES_DIR: &str = "notes";
+const TRASH_DIR: &str = "trash";
+const TITLE_PROBE_BYTES: u64 = 512;
+const TITLE_MAX_CHARS: usize = 80;
+const UNTITLED: &str = "Untitled";
+const MAX_ID_LEN: usize = 64;
+const ID_ATTEMPTS: u32 = 1000;
+
+#[cfg(target_os = "macos")]
+const DATA_SUBDIR: &str = "Library/Application Support/rustnote";
+#[cfg(not(target_os = "macos"))]
+const DATA_SUBDIR: &str = ".local/share/rustnote";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteMeta {
+    pub id: String,
+    pub title: String,
+    pub modified_ms: u128,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrashedNote {
+    pub id: String,
+    pub title: String,
+    pub trashed_ms: u128,
+    pub bytes: u64,
+}
+
+struct TrashEntry {
+    id: String,
+    trashed_ms: u128,
+    path: PathBuf,
+}
+
+pub struct Store {
+    root: PathBuf,
+    notes: PathBuf,
+    trash: PathBuf,
+}
+
+impl Store {
+    pub fn default_root() -> Option<PathBuf> {
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(DATA_SUBDIR))
+    }
+
+    pub fn open(root: impl Into<PathBuf>) -> io::Result<Self> {
+        let root = root.into();
+        let notes = root.join(NOTES_DIR);
+        let trash = root.join(TRASH_DIR);
+        fs::create_dir_all(&notes)?;
+        fs::create_dir_all(&trash)?;
+        Ok(Self { root, notes, trash })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn notes_dir(&self) -> &Path {
+        &self.notes
+    }
+
+    pub fn trash_dir(&self) -> &Path {
+        &self.trash
+    }
+
+    pub fn create(&self) -> io::Result<String> {
+        let timestamp = epoch_ms(SystemTime::now());
+        for attempt in 0..ID_ATTEMPTS {
+            let id = candidate_id(timestamp, attempt);
+            let created = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(self.note_path(&id)?);
+            match created {
+                Ok(_) => return Ok(id),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::other("could not allocate a unique note id"))
+    }
+
+    pub fn read(&self, id: &str) -> io::Result<String> {
+        fs::read_to_string(self.note_path(id)?)
+    }
+
+    pub fn read_head(&self, id: &str, max_bytes: u64) -> io::Result<String> {
+        read_text_head(&self.note_path(id)?, max_bytes)
+    }
+
+    pub fn read_trashed_head(&self, id: &str, max_bytes: u64) -> io::Result<String> {
+        let entry = self
+            .trash_entries()?
+            .into_iter()
+            .filter(|entry| entry.id == id)
+            .max_by_key(|entry| entry.trashed_ms)
+            .ok_or_else(|| not_in_trash(id))?;
+        read_text_head(&entry.path, max_bytes)
+    }
+
+    pub fn delete(&self, id: &str) -> io::Result<()> {
+        fs::remove_file(self.note_path(id)?)
+    }
+
+    pub fn write(&self, id: &str, text: &str) -> io::Result<()> {
+        self.write_with(id, |writer| writer.write_all(text.as_bytes()))
+    }
+
+    pub fn write_with(
+        &self,
+        id: &str,
+        fill: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    ) -> io::Result<()> {
+        write_atomically(&self.note_path(id)?, fill)
+    }
+
+    pub fn list(&self) -> io::Result<Vec<NoteMeta>> {
+        let mut notes = Vec::new();
+        for entry in fs::read_dir(&self.notes)? {
+            let path = entry?.path();
+            let Some(id) = note_id(&path) else {
+                continue;
+            };
+            let metadata = fs::metadata(&path)?;
+            notes.push(NoteMeta {
+                id,
+                title: read_title(&path),
+                modified_ms: metadata.modified().map_or(0, epoch_ms),
+                bytes: metadata.len(),
+            });
+        }
+        notes.sort_by(|left, right| {
+            right
+                .modified_ms
+                .cmp(&left.modified_ms)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        Ok(notes)
+    }
+
+    pub fn move_to_trash(&self, id: &str) -> io::Result<()> {
+        self.move_to_trash_at(id, SystemTime::now())
+    }
+
+    pub fn trashed_notes(&self) -> io::Result<Vec<TrashedNote>> {
+        let mut notes = Vec::new();
+        for entry in self.trash_entries()? {
+            notes.push(TrashedNote {
+                title: read_title(&entry.path),
+                bytes: fs::metadata(&entry.path)?.len(),
+                trashed_ms: entry.trashed_ms,
+                id: entry.id,
+            });
+        }
+        notes.sort_by_key(|note| Reverse(note.trashed_ms));
+        Ok(notes)
+    }
+
+    pub fn restore(&self, id: &str) -> io::Result<()> {
+        let target = self.note_path(id)?;
+        let entry = self
+            .trash_entries()?
+            .into_iter()
+            .filter(|entry| entry.id == id)
+            .max_by_key(|entry| entry.trashed_ms)
+            .ok_or_else(|| not_in_trash(id))?;
+        if target.try_exists()? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("a note with id {id:?} already exists"),
+            ));
+        }
+        fs::rename(entry.path, target)
+    }
+
+    pub fn delete_forever(&self, id: &str) -> io::Result<()> {
+        let matching: Vec<TrashEntry> = self
+            .trash_entries()?
+            .into_iter()
+            .filter(|entry| entry.id == id)
+            .collect();
+        if matching.is_empty() {
+            return Err(not_in_trash(id));
+        }
+        matching
+            .iter()
+            .try_for_each(|entry| fs::remove_file(&entry.path))
+    }
+
+    pub fn empty_trash(&self) -> io::Result<usize> {
+        self.delete_trash_where(|_| true)
+    }
+
+    pub fn delete_expired(&self, retention: Duration, now: SystemTime) -> io::Result<usize> {
+        let cutoff = epoch_ms(now).saturating_sub(retention.as_millis());
+        self.delete_trash_where(|entry| entry.trashed_ms <= cutoff)
+    }
+
+    fn move_to_trash_at(&self, id: &str, now: SystemTime) -> io::Result<()> {
+        let source = self.note_path(id)?;
+        let name = format!("{id}.{}.{EXTENSION}", epoch_ms(now));
+        fs::rename(source, self.trash.join(name))
+    }
+
+    fn delete_trash_where(&self, condition: impl Fn(&TrashEntry) -> bool) -> io::Result<usize> {
+        let expired: Vec<TrashEntry> = self
+            .trash_entries()?
+            .into_iter()
+            .filter(condition)
+            .collect();
+        expired
+            .iter()
+            .try_for_each(|entry| fs::remove_file(&entry.path))?;
+        Ok(expired.len())
+    }
+
+    fn trash_entries(&self) -> io::Result<Vec<TrashEntry>> {
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(&self.trash)? {
+            entries.extend(trash_entry(entry?.path()));
+        }
+        Ok(entries)
+    }
+
+    fn note_path(&self, id: &str) -> io::Result<PathBuf> {
+        if !is_valid_id(id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid note id: {id:?}"),
+            ));
+        }
+        Ok(self.notes.join(format!("{id}.{EXTENSION}")))
+    }
+}
+
+fn not_in_trash(id: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("note {id:?} is not in the trash"),
+    )
+}
+
+fn is_valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_ID_LEN
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn candidate_id(timestamp: u128, attempt: u32) -> String {
+    match attempt {
+        0 => format!("n{timestamp}"),
+        _ => format!("n{timestamp}_{attempt}"),
+    }
+}
+
+fn epoch_ms(time: SystemTime) -> u128 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis())
+}
+
+fn markdown_stem(path: &Path) -> Option<&str> {
+    if path.extension()? != EXTENSION {
+        return None;
+    }
+    path.file_stem()?.to_str()
+}
+
+fn note_id(path: &Path) -> Option<String> {
+    markdown_stem(path)
+        .filter(|stem| is_valid_id(stem))
+        .map(str::to_owned)
+}
+
+fn trash_entry(path: PathBuf) -> Option<TrashEntry> {
+    let (id, trashed_ms) = markdown_stem(&path)?.rsplit_once('.')?;
+    let id = is_valid_id(id).then(|| id.to_owned())?;
+    let trashed_ms = trashed_ms.parse().ok()?;
+    Some(TrashEntry {
+        id,
+        trashed_ms,
+        path,
+    })
+}
+
+fn read_text_head(path: &Path, max_bytes: u64) -> io::Result<String> {
+    let mut head = read_head(path, max_bytes)?;
+    let valid = match std::str::from_utf8(&head) {
+        Ok(text) => text.len(),
+        Err(error) if error.error_len().is_none() => error.valid_up_to(),
+        Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
+    };
+    head.truncate(valid);
+    Ok(String::from_utf8(head).expect("truncated to valid UTF-8"))
+}
+
+fn read_head(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let mut head = Vec::new();
+    File::open(path)?.take(max_bytes).read_to_end(&mut head)?;
+    Ok(head)
+}
+
+fn read_title(path: &Path) -> String {
+    let head = read_head(path, TITLE_PROBE_BYTES).unwrap_or_default();
+    title_from(&String::from_utf8_lossy(&head))
+}
+
+fn is_slash_command(line: &str) -> bool {
+    line.starts_with('/') && !line.contains(' ')
+}
+
+fn title_from(head: &str) -> String {
+    head.lines()
+        .map(str::trim)
+        .filter(|line| !is_slash_command(line))
+        .map(|line| line.trim_start_matches('#').trim())
+        .find(|line| !line.is_empty())
+        .map_or_else(
+            || UNTITLED.to_owned(),
+            |line| line.chars().take(TITLE_MAX_CHARS).collect(),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::buffer::Buffer;
+    use std::thread::sleep;
+
+    const HOUR: Duration = Duration::from_secs(3_600);
+
+    fn open_store() -> (tempfile::TempDir, Store) {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path().join("rustnote")).unwrap();
+        (root, store)
+    }
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn note(store: &Store, text: &str) -> String {
+        let id = store.create().unwrap();
+        store.write(&id, text).unwrap();
+        id
+    }
+
+    fn listed_ids(store: &Store) -> Vec<String> {
+        store
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|note| note.id)
+            .collect()
+    }
+
+    fn trashed_ids(store: &Store) -> Vec<String> {
+        store
+            .trashed_notes()
+            .unwrap()
+            .into_iter()
+            .map(|note| note.id)
+            .collect()
+    }
+
+    #[test]
+    fn title_comes_from_the_first_line_with_text() {
+        assert_eq!(title_from("# Contas do mês\nresto"), "Contas do mês");
+        assert_eq!(title_from("/math\n\n## Mercado\n1 + 1"), "Mercado");
+        assert_eq!(title_from("texto direto"), "texto direto");
+        assert_eq!(title_from(""), UNTITLED);
+        assert_eq!(title_from("/math\n"), UNTITLED);
+        assert_eq!(title_from("###\n"), UNTITLED);
+        assert_eq!(
+            title_from(&"a".repeat(300)).chars().count(),
+            TITLE_MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn creates_writes_and_reads() {
+        let (_root, store) = open_store();
+        let id = store.create().unwrap();
+        assert_eq!(store.read(&id).unwrap(), "");
+        store.write(&id, "# Oi\ncorpo").unwrap();
+        assert_eq!(store.read(&id).unwrap(), "# Oi\ncorpo");
+    }
+
+    #[test]
+    fn read_head_stops_at_a_whole_char() {
+        let (_root, store) = open_store();
+        let id = note(&store, "ação\nmais");
+        assert_eq!(store.read_head(&id, 2).unwrap(), "a");
+        assert_eq!(store.read_head(&id, 3).unwrap(), "aç");
+        assert_eq!(store.read_head(&id, 4).unwrap(), "aç");
+        assert_eq!(store.read_head(&id, 99).unwrap(), "ação\nmais");
+        assert_eq!(
+            store.read_head("missing", 10).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn trashed_heads_are_readable_until_the_note_leaves_the_trash() {
+        let (_root, store) = open_store();
+        let id = note(&store, "# Gone\nbody");
+        store.move_to_trash(&id).unwrap();
+        assert_eq!(store.read_trashed_head(&id, 6).unwrap(), "# Gone");
+        store.delete_forever(&id).unwrap();
+        assert_eq!(
+            store.read_trashed_head(&id, 6).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn deleting_skips_the_trash() {
+        let (_root, store) = open_store();
+        let kept = note(&store, "kept");
+        let gone = note(&store, "gone");
+        store.delete(&gone).unwrap();
+        assert_eq!(listed_ids(&store), [kept]);
+        assert!(trashed_ids(&store).is_empty());
+        assert_eq!(
+            store.delete(&gone).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn writing_leaves_no_staging_file() {
+        let (_root, store) = open_store();
+        let id = note(&store, "texto");
+        assert_eq!(file_names(store.notes_dir()), vec![format!("{id}.md")]);
+    }
+
+    #[test]
+    fn failed_write_keeps_the_previous_content() {
+        let (_root, store) = open_store();
+        let id = note(&store, "original");
+        let outcome = store.write_with(&id, |writer| {
+            writer.write_all(b"partial")?;
+            Err(io::Error::other("disk exploded"))
+        });
+        assert!(outcome.is_err());
+        assert_eq!(store.read(&id).unwrap(), "original");
+        assert_eq!(file_names(store.notes_dir()), vec![format!("{id}.md")]);
+    }
+
+    #[test]
+    fn write_with_streams_straight_from_a_buffer() {
+        let (_root, store) = open_store();
+        let id = store.create().unwrap();
+        let buffer = Buffer::from_text("do rope\n");
+        store
+            .write_with(&id, |writer| buffer.write_to(writer))
+            .unwrap();
+        assert_eq!(store.read(&id).unwrap(), "do rope\n");
+    }
+
+    #[test]
+    fn lists_newest_first_with_titles() {
+        let (_root, store) = open_store();
+        let older = note(&store, "# Primeira");
+        sleep(Duration::from_millis(20));
+        let newer = note(&store, "/math\n# Segunda\n1 + 1");
+        let notes = store.list().unwrap();
+        assert_eq!(notes.len(), 2);
+        assert_eq!(
+            (notes[0].id.as_str(), notes[0].title.as_str()),
+            (newer.as_str(), "Segunda")
+        );
+        assert_eq!(
+            (notes[1].id.as_str(), notes[1].title.as_str()),
+            (older.as_str(), "Primeira")
+        );
+    }
+
+    #[test]
+    fn ignores_files_that_are_not_notes() {
+        let (_root, store) = open_store();
+        fs::write(store.notes_dir().join("foto.png"), b"x").unwrap();
+        fs::write(store.notes_dir().join("n1.md.tmp"), b"x").unwrap();
+        fs::write(store.notes_dir().join("com espaco.md"), b"x").unwrap();
+        fs::write(store.trash_dir().join("n1.md"), b"x").unwrap();
+        fs::write(store.trash_dir().join("n1.abc.md"), b"x").unwrap();
+        assert!(store.list().unwrap().is_empty());
+        assert!(store.trashed_notes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn path_like_ids_are_rejected() {
+        let (_root, store) = open_store();
+        for invalid in ["../fora", "a/b", "", "a.b", "com espaco"] {
+            assert!(store.read(invalid).is_err(), "{invalid:?}");
+            assert!(store.write(invalid, "x").is_err(), "{invalid:?}");
+            assert!(store.move_to_trash(invalid).is_err(), "{invalid:?}");
+            assert!(store.restore(invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn ids_created_back_to_back_never_collide() {
+        let (_root, store) = open_store();
+        let mut ids: Vec<String> = (0..50).map(|_| store.create().unwrap()).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 50);
+    }
+
+    #[test]
+    fn trashing_hides_the_note_and_restoring_brings_it_back() {
+        let (_root, store) = open_store();
+        let kept = note(&store, "# Kept");
+        let trashed = note(&store, "# Gone for now\nbody");
+
+        store.move_to_trash(&trashed).unwrap();
+        assert_eq!(listed_ids(&store), std::slice::from_ref(&kept));
+        let in_trash = store.trashed_notes().unwrap();
+        assert_eq!(in_trash.len(), 1);
+        assert_eq!(
+            (in_trash[0].id.as_str(), in_trash[0].title.as_str()),
+            (trashed.as_str(), "Gone for now")
+        );
+
+        store.restore(&trashed).unwrap();
+        assert_eq!(store.read(&trashed).unwrap(), "# Gone for now\nbody");
+        assert_eq!(listed_ids(&store).len(), 2);
+        assert!(trashed_ids(&store).is_empty());
+    }
+
+    #[test]
+    fn restoring_keeps_the_original_position_in_the_list() {
+        let (_root, store) = open_store();
+        let older = note(&store, "older");
+        sleep(Duration::from_millis(20));
+        let newer = note(&store, "newer");
+        store.move_to_trash(&older).unwrap();
+        store.restore(&older).unwrap();
+        assert_eq!(listed_ids(&store), [newer, older]);
+    }
+
+    #[test]
+    fn missing_notes_report_not_found() {
+        let (_root, store) = open_store();
+        let kind = |result: io::Result<()>| result.unwrap_err().kind();
+        assert_eq!(kind(store.move_to_trash("n1")), io::ErrorKind::NotFound);
+        assert_eq!(kind(store.restore("n1")), io::ErrorKind::NotFound);
+        assert_eq!(kind(store.delete_forever("n1")), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn restore_never_overwrites_an_existing_note() {
+        let (_root, store) = open_store();
+        let id = note(&store, "first life");
+        store.move_to_trash(&id).unwrap();
+        store.write(&id, "second life").unwrap();
+        let error = store.restore(&id).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(store.read(&id).unwrap(), "second life");
+        assert_eq!(trashed_ids(&store), [id]);
+    }
+
+    #[test]
+    fn expired_notes_are_deleted_by_age() {
+        let (_root, store) = open_store();
+        let start = SystemTime::now();
+        let early = note(&store, "early");
+        let late = note(&store, "late");
+        store.move_to_trash_at(&early, start).unwrap();
+        store.move_to_trash_at(&late, start + 3 * HOUR).unwrap();
+
+        assert_eq!(store.delete_expired(2 * HOUR, start + HOUR).unwrap(), 0);
+        assert_eq!(store.delete_expired(2 * HOUR, start + 4 * HOUR).unwrap(), 1);
+        assert_eq!(trashed_ids(&store), [late]);
+        assert_eq!(store.delete_expired(2 * HOUR, start + 5 * HOUR).unwrap(), 1);
+        assert!(trashed_ids(&store).is_empty());
+    }
+
+    #[test]
+    fn trash_is_newest_first() {
+        let (_root, store) = open_store();
+        let start = SystemTime::now();
+        let first = note(&store, "first");
+        let second = note(&store, "second");
+        store.move_to_trash_at(&first, start).unwrap();
+        store.move_to_trash_at(&second, start + HOUR).unwrap();
+        assert_eq!(trashed_ids(&store), [second, first]);
+    }
+
+    #[test]
+    fn notes_can_be_deleted_forever_one_by_one_or_all_at_once() {
+        let (_root, store) = open_store();
+        let ids: Vec<String> = (0..3)
+            .map(|index| note(&store, &index.to_string()))
+            .collect();
+        ids.iter().for_each(|id| store.move_to_trash(id).unwrap());
+
+        store.delete_forever(&ids[0]).unwrap();
+        assert_eq!(trashed_ids(&store).len(), 2);
+        assert_eq!(store.empty_trash().unwrap(), 2);
+        assert!(file_names(store.trash_dir()).is_empty());
+        assert!(listed_ids(&store).is_empty());
+    }
+}

@@ -1,0 +1,123 @@
+# Rustnote
+
+A quick notepad for macOS, written in Rust. Open it with ⌥S from anywhere, write, and hide it again. Notes are plain Markdown files on your Mac: no account, no sync, no cloud.
+
+Rustnote is built to stay out of the way. It idles at about 30 MB of memory and 0% CPU, and the app is a single 7 MB binary.
+
+## Install
+
+Rustnote needs macOS 11 or newer and runs natively on Apple Silicon and Intel.
+
+**With curl**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/cruzgiovanni/rustnote/main/scripts/install.sh | sh
+```
+
+This puts `Rustnote.app` in `/Applications`, or in `~/Applications` when `/Applications` is not writable. Run the same command again to update.
+
+**With Homebrew**
+
+```sh
+brew tap cruzgiovanni/rustnote https://github.com/cruzgiovanni/rustnote
+brew install --cask rustnote
+```
+
+Update with `brew upgrade --cask rustnote`.
+
+**From a release**
+
+Download `Rustnote.zip` from the [latest release](https://github.com/cruzgiovanni/rustnote/releases/latest), unzip it and drag `Rustnote.app` to Applications. Rustnote is not notarized by Apple, so macOS blocks a downloaded copy the first time: open **System Settings › Privacy & Security** and click **Open Anyway**. The curl and Homebrew installs do not need this step.
+
+## Features
+
+* **Always one keystroke away.** ⌥S shows or hides Rustnote from any app. Closing the window hides it; ⌘Q quits.
+* **Markdown, shown with color.** `#`, `##` and `###` headings, `**bold**`, `_italic_` and links are colored as you type, and the file stays plain Markdown.
+* **Lists and checklists.** Type `- ` or `* ` for a bullet and `[] ` for a checkbox. Enter continues the list, Tab and ⇧Tab change the level, and a click checks a box.
+* **Math notes.** Start a note with `/math` and end a line with `=` to see the result. Name values with `price = 12` or `price: 12` and use them below.
+* **Notes as cards.** ⌘O shows every note as a card, with search. Pin the notes you use most to keep them first.
+* **Find in the note.** ⌘F, then Enter or ⌘G for the next match and ⇧Enter or ⇧⌘G for the previous one.
+* **Trash with undo.** ⌘D moves a note to the trash, and a short notice lets you undo it. Trashed notes are erased after a day, or after the time you choose.
+* **Picks up where you left off.** Rustnote reopens the last note with the cursor where it was.
+* **Native macOS.** Right-click for spelling suggestions and Look Up, a real Settings window, light and dark themes that follow the system.
+* **Export.** ⌘E saves the note as Markdown (`.md`) or plain text (`.txt`).
+
+## Shortcuts
+
+| Action | Shortcut | Name in `settings.json` |
+| --- | --- | --- |
+| Show or hide Rustnote, from anywhere | ⌥S | `toggle_window` |
+| New note | ⌘N | `new_note` |
+| Move the note to the trash | ⌘D | `delete_note` |
+| Previous note | ⌘[ | `previous_note` |
+| Next note | ⌘] | `next_note` |
+| All notes | ⌘O | `show_notes` |
+| Trash | ⇧⌘T | `show_trash` |
+| Export the note | ⌘E | `export_note` |
+| Settings | ⌘, | `open_settings` |
+| Find | ⌘F | |
+| Bold, italic | ⌘B, ⌘I | |
+| Bigger, smaller text | ⌘+, ⌘- | |
+| Open a link | ⌘-click | |
+
+The shortcuts with a name can be changed in Settings or in `settings.json`.
+
+## Settings
+
+⌘, opens Settings. They are saved in `settings.json`, which only needs the values you change:
+
+```json
+{
+  "theme": "system",
+  "font_size": 14,
+  "trash_retention": "1d",
+  "delete_immediately": false,
+  "keymap": {
+    "new_note": "cmd-shift-n"
+  }
+}
+```
+
+* `theme`: `system` follows the macOS appearance. The built-in themes are `papel` and `areia` (light) and `grafite` and `noite` (dark).
+* `font_size`: 9 to 36. The editor font is Menlo.
+* `trash_retention`: how long trashed notes are kept, such as `"12h"`, `"7d"` or `"never"`.
+* `delete_immediately`: skip the trash and erase notes right away.
+* `keymap`: shortcuts written as `cmd-shift-n`, using `cmd`, `ctrl`, `alt` (or `option`) and `shift`.
+
+A typo, an out-of-range value or an invalid shortcut shows a message that says what is wrong.
+
+## Your notes
+
+```
+~/Library/Application Support/rustnote/
+  settings.json
+  state.json   pinned notes and the last open note
+  notes/       one Markdown file per note
+  trash/       trashed notes, until they expire
+```
+
+Back up or sync this folder however you like. Uninstalling Rustnote leaves it in place.
+
+## Build from source
+
+You need the Rust toolchain and the Xcode Command Line Tools (`xcode-select --install`).
+
+```sh
+git clone https://github.com/cruzgiovanni/rustnote
+cd rustnote
+cargo run --release -p rustnote
+cargo test --workspace
+```
+
+`scripts/bundle.sh` builds the universal `Rustnote.app` with its icon. Compiling the icon needs `actool` from Xcode 26 or newer, so releases are bundled on GitHub Actions.
+
+## Releasing
+
+1. Set the new version in `app/Cargo.toml`.
+2. Commit, then tag and push: `git tag v0.2.0 && git push origin main v0.2.0`.
+
+The release workflow runs the tests, builds and bundles the universal app, publishes `Rustnote.zip` on GitHub Releases and updates the Homebrew cask in `Casks/rustnote.rb`.
+
+## License
+
+[MIT](LICENSE)

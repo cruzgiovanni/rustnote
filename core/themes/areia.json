@@ -1,0 +1,12 @@
+{
+  "name": "areia",
+  "background": "#F4EFE6",
+  "text": "#3B3732",
+  "h1": "#9C5B33",
+  "h2": "#5C7149",
+  "h3": "#74638C",
+  "muted": "#8C877C",
+  "cursor": "#3B3732",
+  "selection": "#E8D7B8",
+  "result": "#6F695E"
+}
