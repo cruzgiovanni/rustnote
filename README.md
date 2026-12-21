@@ -51,12 +51,16 @@ Download `Rustnote.zip` from the [latest release](https://github.com/cruzgiovann
 * **Always one keystroke away.** ⌥S shows or hides Rustnote from any app. Closing the window hides it; ⌘Q quits.
 * **Markdown, shown with color.** `#`, `##` and `###` headings, `**bold**`, `_italic_` and links are colored as you type, and the file stays plain Markdown.
 * **Lists and checklists.** Type `- ` or `* ` for a bullet and `[] ` for a checkbox. Enter continues the list, Tab and ⇧Tab change the level, and a click checks a box.
-* **Math notes.** Start a note with `/math` and end a line with `=` to see the result. Name values with `price = 12` or `price: 12` and use them below.
+* **Commands.** Type `/` at the start of a line to list them, then press the number of the one you want, or use the arrows and Enter. The command goes to the first line and works on the whole note:
+  * `/math` calculates the lines that end with `=`. Name values with `price = 12` or `price: 12` and use them below.
+  * `/sum` adds up the numbers in the note, one per line: `Jaime 43` and `5 bananas` make 48. When a line has more than one number, the last one counts. Dates, times, percentages and headings are left out.
+  * `/list` turns every line into a checkbox, including the ones you add later.
 * **Notes as cards.** ⌘O shows every note as a card, with search. Pin the notes you use most to keep them first.
 * **Find in the note.** ⌘F, then Enter or ⌘G for the next match and ⇧Enter or ⇧⌘G for the previous one.
 * **Trash with undo.** ⌘D moves a note to the trash, and a short notice lets you undo it. Trashed notes are erased after a day, or after the time you choose.
 * **Picks up where you left off.** Rustnote reopens the last note with the cursor where it was.
 * **Native macOS.** Right-click for spelling suggestions and Look Up, a real Settings window, light and dark themes that follow the system, with the theme you choose for each mode.
+* **Your own themes.** Import a [theme file](#themes) with your colors.
 * **Export.** ⌘E saves the note as Markdown (`.md`) or plain text (`.txt`).
 
 ## Shortcuts
@@ -98,7 +102,7 @@ The shortcuts with a name can be changed in Settings or in `settings.json`.
 }
 ```
 
-* `theme`: `system` follows the macOS appearance, and a theme name keeps that theme in both modes. The built-in themes are `papel` and `areia` (light) and `grafite` and `noite` (dark).
+* `theme`: `system` follows the macOS appearance, and a theme name keeps that theme in both modes. The built-in themes are `papel`, `areia` and `aquarela` (light) and `grafite`, `noite` and `brasa` (dark).
 * `light_theme` and `dark_theme`: the themes `system` uses in Light Mode and in Dark Mode.
 * `window_shadow`: `false` removes the shadow around the window.
 * `font_size`: 9 to 36. The editor font is Menlo.
@@ -106,7 +110,28 @@ The shortcuts with a name can be changed in Settings or in `settings.json`.
 * `delete_immediately`: skip the trash and erase notes right away.
 * `keymap`: shortcuts written as `cmd-shift-n`, using `cmd`, `ctrl`, `alt` (or `option`) and `shift`.
 
-A typo, an out-of-range value or an invalid shortcut shows a message that says what is wrong.
+A typo, an out-of-range value or an invalid shortcut shows a message that says what is wrong. If you then change something in the Settings window, the file with the mistake is kept as `settings.broken.json`.
+
+## Themes
+
+A theme is a JSON file with a name and nine colors, all of them required:
+
+```json
+{
+  "name": "oceano",
+  "background": "#0B1E2D",
+  "text": "#D7E3EA",
+  "h1": "#7CC4E8",
+  "h2": "#8FD6B5",
+  "h3": "#C5B3F0",
+  "muted": "#6F8796",
+  "cursor": "#FFFFFF",
+  "selection": "#1D3B52",
+  "result": "#8FD6B5"
+}
+```
+
+Choose **Import Theme…** in Settings › Appearance to add it. Rustnote copies the file to its `themes` folder, starts using the theme and lists it under Light or Dark, depending on the background. Import a file with the same name to update the theme. **Show Themes Folder** opens the folder, where you can edit or delete your themes; the changes appear the next time you open Settings.
 
 ## Your notes
 
@@ -116,6 +141,7 @@ A typo, an out-of-range value or an invalid shortcut shows a message that says w
   state.json   pinned notes and the last open note
   notes/       one Markdown file per note
   trash/       trashed notes, until they expire
+  themes/      the themes you imported
 ```
 
 Back up or sync this folder however you like. Uninstalling Rustnote leaves it in place.
