@@ -1,6 +1,6 @@
 use crate::files::write_atomically;
 use crate::keymap::{Keymap, KeymapError};
-use crate::theme::SYSTEM_THEME;
+use crate::theme::{Appearance, DARK_THEME, DEFAULT_THEME, SYSTEM_THEME};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fmt;
@@ -104,7 +104,7 @@ impl Default for FontSize {
 pub enum SettingsError {
     Io(io::Error),
     InvalidJson(String),
-    EmptyTheme,
+    EmptyTheme(&'static str),
     InvalidFontSize(u16),
     InvalidRetention(String),
     Keymap(KeymapError),
@@ -115,7 +115,7 @@ impl fmt::Display for SettingsError {
         match self {
             Self::Io(error) => write!(f, "could not read settings: {error}"),
             Self::InvalidJson(reason) => write!(f, "invalid settings: {reason}"),
-            Self::EmptyTheme => f.write_str("theme cannot be empty"),
+            Self::EmptyTheme(key) => write!(f, "{key} cannot be empty"),
             Self::InvalidFontSize(points) => write!(
                 f,
                 "font_size {points} is out of range, use {} to {}",
@@ -136,6 +136,9 @@ impl std::error::Error for SettingsError {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub theme: String,
+    pub light_theme: String,
+    pub dark_theme: String,
+    pub window_shadow: bool,
     pub font_size: FontSize,
     pub trash_retention: TrashRetention,
     pub delete_immediately: bool,
@@ -146,6 +149,9 @@ pub struct Settings {
 #[serde(deny_unknown_fields, default)]
 struct SettingsFile {
     theme: String,
+    light_theme: String,
+    dark_theme: String,
+    window_shadow: bool,
     font_size: u16,
     trash_retention: String,
     delete_immediately: bool,
@@ -162,6 +168,9 @@ impl From<&Settings> for SettingsFile {
     fn from(settings: &Settings) -> Self {
         Self {
             theme: settings.theme.clone(),
+            light_theme: settings.light_theme.clone(),
+            dark_theme: settings.dark_theme.clone(),
+            window_shadow: settings.window_shadow,
             font_size: settings.font_size.points(),
             trash_retention: settings.trash_retention.to_string(),
             delete_immediately: settings.delete_immediately,
@@ -174,6 +183,9 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: SYSTEM_THEME.to_owned(),
+            light_theme: DEFAULT_THEME.to_owned(),
+            dark_theme: DARK_THEME.to_owned(),
+            window_shadow: true,
             font_size: FontSize::default(),
             trash_retention: TrashRetention::default(),
             delete_immediately: false,
@@ -190,18 +202,25 @@ impl Settings {
     pub fn from_json(json: &str) -> Result<Self, SettingsError> {
         let file: SettingsFile = serde_json::from_str(json)
             .map_err(|error| SettingsError::InvalidJson(error.to_string()))?;
-        let theme = file.theme.trim();
-        if theme.is_empty() {
-            return Err(SettingsError::EmptyTheme);
-        }
         Ok(Self {
-            theme: theme.to_owned(),
+            theme: theme_name(&file.theme, "theme")?,
+            light_theme: theme_name(&file.light_theme, "light_theme")?,
+            dark_theme: theme_name(&file.dark_theme, "dark_theme")?,
+            window_shadow: file.window_shadow,
             font_size: FontSize::new(file.font_size)
                 .ok_or(SettingsError::InvalidFontSize(file.font_size))?,
             trash_retention: file.trash_retention.parse()?,
             delete_immediately: file.delete_immediately,
             keymap: Keymap::from_overrides(&file.keymap).map_err(SettingsError::Keymap)?,
         })
+    }
+
+    pub fn theme_name(&self, appearance: Appearance) -> &str {
+        match (self.theme.as_str(), appearance) {
+            (SYSTEM_THEME, Appearance::Light) => &self.light_theme,
+            (SYSTEM_THEME, Appearance::Dark) => &self.dark_theme,
+            (name, _) => name,
+        }
     }
 
     pub fn to_json(&self) -> String {
@@ -222,6 +241,14 @@ impl Settings {
     }
 }
 
+fn theme_name(text: &str, key: &'static str) -> Result<String, SettingsError> {
+    let name = text.trim();
+    if name.is_empty() {
+        return Err(SettingsError::EmptyTheme(key));
+    }
+    Ok(name.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,6 +263,9 @@ mod tests {
     fn defaults() {
         let settings = Settings::default();
         assert_eq!(settings.theme, SYSTEM_THEME);
+        assert_eq!(settings.light_theme, DEFAULT_THEME);
+        assert_eq!(settings.dark_theme, DARK_THEME);
+        assert!(settings.window_shadow);
         assert_eq!(settings.font_size.points(), 14);
         assert_eq!(settings.trash_retention, TrashRetention::Hours(24));
         assert!(!settings.delete_immediately);
@@ -289,6 +319,16 @@ mod tests {
     }
 
     #[test]
+    fn automatic_theme_uses_the_theme_chosen_for_each_appearance() {
+        let mut settings =
+            Settings::from_json(r#"{ "light_theme": "areia", "dark_theme": "noite" }"#).unwrap();
+        assert_eq!(settings.theme_name(Appearance::Light), "areia");
+        assert_eq!(settings.theme_name(Appearance::Dark), "noite");
+        settings.theme = "papel".to_owned();
+        assert_eq!(settings.theme_name(Appearance::Dark), "papel");
+    }
+
+    #[test]
     fn font_size_is_bounded() {
         assert!(FontSize::new(FontSize::MIN - 1).is_none());
         assert!(FontSize::new(FontSize::MAX + 1).is_none());
@@ -317,6 +357,7 @@ mod tests {
             r#"{ "fontsize": 14 }"#,
             r#"{ "theme": "  " }"#,
             r#"{ "trash_retention": "1 week" }"#,
+            r#"{ "dark_theme": "" }"#,
             r#"{ "keymap": { "delete_note": "cmd-c" } }"#,
             r#"{ "font_size": "big" }"#,
         ];
@@ -327,14 +368,15 @@ mod tests {
         assert!(messages[0].contains("fontsize"), "{}", messages[0]);
         assert_eq!(messages[1], "theme cannot be empty");
         assert!(messages[2].contains("\"1 week\""), "{}", messages[2]);
+        assert_eq!(messages[3], "dark_theme cannot be empty");
         assert_eq!(
-            messages[3],
+            messages[4],
             "keymap: delete_note: cmd-c is reserved by macOS or text editing"
         );
         assert!(
-            messages[4].starts_with("invalid settings"),
+            messages[5].starts_with("invalid settings"),
             "{}",
-            messages[4]
+            messages[5]
         );
     }
 
@@ -345,6 +387,8 @@ mod tests {
         settings.theme = "grafite".to_owned();
         settings.trash_retention = TrashRetention::Forever;
         settings.delete_immediately = true;
+        settings.dark_theme = "noite".to_owned();
+        settings.window_shadow = false;
         let json = settings.to_json();
         assert_eq!(Settings::from_json(&json).unwrap(), settings);
         assert!(json.contains("next_note"));

@@ -120,15 +120,6 @@ impl Theme {
     pub fn builtin_by_name(name: &str) -> Option<Self> {
         Self::builtin().into_iter().find(|theme| theme.name == name)
     }
-
-    pub fn for_setting(name: &str, appearance: Appearance) -> Option<Self> {
-        let name = match (name, appearance) {
-            (SYSTEM_THEME, Appearance::Light) => DEFAULT_THEME,
-            (SYSTEM_THEME, Appearance::Dark) => DARK_THEME,
-            (name, _) => name,
-        };
-        Self::builtin_by_name(name)
-    }
 }
 
 impl Default for Theme {
@@ -165,15 +156,10 @@ mod tests {
     }
 
     #[test]
-    fn system_theme_follows_the_appearance() {
-        let light = Theme::for_setting(SYSTEM_THEME, Appearance::Light).unwrap();
-        let dark = Theme::for_setting(SYSTEM_THEME, Appearance::Dark).unwrap();
-        assert_eq!(light.name, DEFAULT_THEME);
-        assert_eq!(dark.name, DARK_THEME);
+    fn the_default_dark_theme_is_darker_than_the_light_one() {
+        let light = Theme::builtin_by_name(DEFAULT_THEME).unwrap();
+        let dark = Theme::builtin_by_name(DARK_THEME).unwrap();
         assert!(dark.background.contrast(Rgb(0, 0, 0)) < light.background.contrast(Rgb(0, 0, 0)));
-        let fixed = Theme::for_setting("areia", Appearance::Dark).unwrap();
-        assert_eq!(fixed.name, "areia");
-        assert!(Theme::for_setting("nope", Appearance::Light).is_none());
     }
 
     #[test]

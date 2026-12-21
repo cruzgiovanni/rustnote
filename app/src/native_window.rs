@@ -2,16 +2,14 @@ use gpui::{Hsla, Window};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{Message, msg_send};
-use objc2_app_kit::{NSColor, NSView, NSWindowButton};
+use objc2_app_kit::{NSColor, NSView, NSWindow, NSWindowButton};
 use objc2_foundation::NSString;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 const TOP_LEFT_GRAVITY: &str = "topLeft";
 
 pub fn hide_traffic_lights(window: &Window) {
-    let native = content_view(window)
-        .window()
-        .expect("the content view belongs to a window");
+    let native = ns_window(window);
     for kind in [
         NSWindowButton::CloseButton,
         NSWindowButton::MiniaturizeButton,
@@ -44,8 +42,18 @@ pub fn paint_background(window: &Window, color: Hsla) {
     let _: () = unsafe { msg_send![&*layer, setBackgroundColor: &*color] };
 }
 
+pub fn show_shadow(window: &Window, shown: bool) {
+    ns_window(window).setHasShadow(shown);
+}
+
 pub fn retained_content_view(window: &Window) -> Retained<NSView> {
     content_view(window).retain()
+}
+
+fn ns_window(window: &Window) -> Retained<NSWindow> {
+    content_view(window)
+        .window()
+        .expect("the content view belongs to a window")
 }
 
 fn content_view(window: &Window) -> &NSView {

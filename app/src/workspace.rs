@@ -170,6 +170,7 @@ impl Workspace {
         preferences::set_appearance(window.appearance(), cx);
         let preferences = cx.global::<Preferences>();
         let (style, problems) = (preferences.style(), preferences.problems());
+        native_window::show_shadow(window, preferences.settings().window_shadow);
         let editor = cx.new(|cx| Editor::new(style, window, cx));
         let cursor = library.state.cursor;
         editor.update(cx, |editor, cx| {
@@ -224,6 +225,7 @@ impl Workspace {
         if self.palette.background != style.palette.background {
             native_window::paint_background(window, style.palette.background);
         }
+        native_window::show_shadow(window, preferences.settings().window_shadow);
         self.palette = style.palette;
         self.editor
             .update(cx, |editor, cx| editor.set_style(style, cx));

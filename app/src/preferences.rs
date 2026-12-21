@@ -29,8 +29,12 @@ impl Preferences {
         &self.settings
     }
 
+    fn theme_name(&self) -> &str {
+        self.settings.theme_name(self.appearance)
+    }
+
     pub fn style(&self) -> EditorStyle {
-        let theme = Theme::for_setting(&self.settings.theme, self.appearance).unwrap_or_default();
+        let theme = Theme::builtin_by_name(self.theme_name()).unwrap_or_default();
         EditorStyle {
             palette: Palette::from(&theme),
             font_size: px(f32::from(self.settings.font_size.points())),
@@ -38,14 +42,10 @@ impl Preferences {
     }
 
     pub fn problems(&self) -> Vec<String> {
-        let theme_problem = Theme::for_setting(&self.settings.theme, self.appearance)
+        let name = self.theme_name();
+        let theme_problem = Theme::builtin_by_name(name)
             .is_none()
-            .then(|| {
-                format!(
-                    "unknown theme {:?}, using {DEFAULT_THEME}",
-                    self.settings.theme
-                )
-            });
+            .then(|| format!("unknown theme {name:?}, using {DEFAULT_THEME}"));
         self.load_problem
             .iter()
             .cloned()
