@@ -6,7 +6,7 @@ Rustnote is built to stay out of the way. It idles at about 30 MB of memory and 
 
 ## Install
 
-Rustnote needs macOS 11 or newer and runs natively on Apple Silicon and Intel.
+Rustnote needs a Mac with Apple silicon (M1 or newer) and macOS 11 or newer.
 
 **With curl**
 
@@ -109,14 +109,14 @@ cargo run --release -p rustnote
 cargo test --workspace
 ```
 
-`scripts/bundle.sh` builds the universal `Rustnote.app` with its icon. Compiling the icon needs `actool` from Xcode 26 or newer, so releases are bundled on GitHub Actions.
+`scripts/bundle.sh` builds `Rustnote.app` with its icon. Compiling the icon needs `actool` from Xcode 26 or newer, so releases are bundled on GitHub Actions.
 
 ## Releasing
 
 1. Set the new version in `app/Cargo.toml`.
 2. Commit, then tag and push: `git tag v0.2.0 && git push origin main v0.2.0`.
 
-The release workflow runs the tests, builds and bundles the universal app, publishes `Rustnote.zip` on GitHub Releases and updates the Homebrew cask in `Casks/rustnote.rb`.
+The release workflow runs the tests, builds and bundles the app, publishes `Rustnote.zip` on GitHub Releases and updates the Homebrew cask in `Casks/rustnote.rb`.
 
 ## License
 

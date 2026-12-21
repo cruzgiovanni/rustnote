@@ -18,17 +18,13 @@ fi
 
 version="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$root/app/Cargo.toml" | head -n 1)"
 
-targets="aarch64-apple-darwin x86_64-apple-darwin"
-rustup target add $targets
-binaries=""
-for target in $targets; do
-    cargo build --release -p rustnote --target "$target" --manifest-path "$root/Cargo.toml"
-    binaries="$binaries $root/target/$target/release/rustnote"
-done
+target="aarch64-apple-darwin"
+rustup target add "$target"
+cargo build --release -p rustnote --target "$target" --manifest-path "$root/Cargo.toml"
 
 rm -rf "$bundle"
 mkdir -p "$contents/MacOS" "$resources"
-lipo -create $binaries -output "$contents/MacOS/rustnote"
+cp "$root/target/$target/release/rustnote" "$contents/MacOS/rustnote"
 cp "$root/app/Info.plist" "$plist"
 plutil -replace CFBundleShortVersionString -string "$version" "$plist"
 plutil -replace CFBundleVersion -string "$version" "$plist"

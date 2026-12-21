@@ -9,6 +9,11 @@ if [ "$(uname -s)" != "Darwin" ]; then
     exit 1
 fi
 
+if [ "$(uname -m)" != "arm64" ]; then
+    echo "install.sh: Rustnote needs a Mac with Apple silicon" >&2
+    exit 1
+fi
+
 if pgrep -x rustnote >/dev/null 2>&1; then
     echo "install.sh: quit Rustnote (⌘Q) and run this again" >&2
     exit 1

@@ -38,7 +38,7 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
-      - name: Bundle the universal app
+      - name: Bundle the app
         run: scripts/bundle.sh
 
       - name: Package
@@ -67,6 +67,7 @@ jobs:
             desc "Quick notepad that stays out of the way"
             homepage "https://github.com/cruzgiovanni/rustnote"
 
+            depends_on arch: :arm64
             depends_on macos: ">= :big_sur"
 
             app "Rustnote.app"
