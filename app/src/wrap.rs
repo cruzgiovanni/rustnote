@@ -10,11 +10,30 @@ pub struct Row {
     pub start: usize,
 }
 
+struct WrappedLine {
+    line: usize,
+    len: usize,
+    hanging: usize,
+    starts: Vec<usize>,
+}
+
+impl WrappedLine {
+    fn start_after(&self, start: usize) -> Option<usize> {
+        let after = self.starts.partition_point(|&other| other <= start);
+        self.starts.get(after).copied()
+    }
+
+    fn start_before(&self, start: usize) -> Option<usize> {
+        let count = self.starts.partition_point(|&other| other < start);
+        self.starts[..count].last().copied()
+    }
+}
+
 pub struct Rows<'a, W: FnMut(&str, usize) -> Vec<usize>> {
     buffer: &'a Buffer,
     wrap: W,
     columns: usize,
-    cached: Option<(usize, Vec<usize>)>,
+    cached: Option<WrappedLine>,
 }
 
 impl<'a, W: FnMut(&str, usize) -> Vec<usize>> Rows<'a, W> {
@@ -29,12 +48,8 @@ impl<'a, W: FnMut(&str, usize) -> Vec<usize>> Rows<'a, W> {
 
     pub fn containing(&mut self, line: usize, column: usize) -> Row {
         let line = line.min(self.buffer.len_lines() - 1);
-        let starts = self.starts(line);
-        let index = starts.partition_point(|&start| start <= column).max(1) - 1;
-        Row {
-            line,
-            start: starts[index],
-        }
+        let start = self.wrapped(line).start_before(column + 1).unwrap_or(0);
+        Row { line, start }
     }
 
     pub fn of_char(&mut self, at: usize) -> Row {
@@ -43,27 +58,23 @@ impl<'a, W: FnMut(&str, usize) -> Vec<usize>> Rows<'a, W> {
     }
 
     pub fn end(&mut self, row: Row) -> usize {
-        let starts = self.starts(row.line);
-        match starts.iter().find(|&&start| start > row.start) {
-            Some(&next) => next,
-            None => self.line_len(row.line),
-        }
+        let wrapped = self.wrapped(row.line);
+        wrapped.start_after(row.start).unwrap_or(wrapped.len)
     }
 
     pub fn is_last_in_line(&mut self, row: Row) -> bool {
-        self.end(row) == self.line_len(row.line)
+        self.end(row) == self.wrapped(row.line).len
     }
 
-    pub fn indent(&self, row: Row) -> usize {
+    pub fn indent(&mut self, row: Row) -> usize {
         match row.start {
             0 => 0,
-            _ => self.hanging_columns(row.line),
+            _ => self.wrapped(row.line).hanging,
         }
     }
 
     pub fn next(&mut self, row: Row) -> Option<Row> {
-        let starts = self.starts(row.line);
-        if let Some(&start) = starts.iter().find(|&&start| start > row.start) {
+        if let Some(start) = self.wrapped(row.line).start_after(row.start) {
             return Some(Row { start, ..row });
         }
         (row.line + 1 < self.buffer.len_lines()).then_some(Row {
@@ -73,12 +84,11 @@ impl<'a, W: FnMut(&str, usize) -> Vec<usize>> Rows<'a, W> {
     }
 
     pub fn previous(&mut self, row: Row) -> Option<Row> {
-        let starts = self.starts(row.line);
-        if let Some(&start) = starts.iter().rev().find(|&&start| start < row.start) {
+        if let Some(start) = self.wrapped(row.line).start_before(row.start) {
             return Some(Row { start, ..row });
         }
         let line = row.line.checked_sub(1)?;
-        let start = *self.starts(line).last().unwrap_or(&0);
+        let start = *self.wrapped(line).starts.last().unwrap_or(&0);
         Some(Row { line, start })
     }
 
@@ -93,35 +103,21 @@ impl<'a, W: FnMut(&str, usize) -> Vec<usize>> Rows<'a, W> {
         None
     }
 
-    fn line_len(&self, line: usize) -> usize {
-        self.buffer.line_len_chars(line).unwrap_or(0)
+    fn wrapped(&mut self, line: usize) -> &WrappedLine {
+        let cached = self.cached.take().filter(|wrapped| wrapped.line == line);
+        let wrapped = cached.unwrap_or_else(|| self.wrap_line(line));
+        self.cached.insert(wrapped)
     }
 
-    fn hanging_columns(&self, line: usize) -> usize {
-        if self.line_len(line) > LONG_LINE_CHARS {
-            return 0;
-        }
-        self.buffer
-            .line_text(line, 0..LIST_PROBE_CHARS)
-            .map_or(0, |prefix| lists::content_column(&prefix))
-            .min(self.columns / 2)
-    }
-
-    fn starts(&mut self, line: usize) -> Vec<usize> {
-        if let Some((cached_line, starts)) = &self.cached
-            && *cached_line == line
-        {
-            return starts.clone();
-        }
-        let starts = self.compute_starts(line);
-        self.cached = Some((line, starts.clone()));
-        starts
-    }
-
-    fn compute_starts(&mut self, line: usize) -> Vec<usize> {
-        let len = self.line_len(line);
+    fn wrap_line(&mut self, line: usize) -> WrappedLine {
+        let len = self.buffer.line_len_chars(line).unwrap_or(0);
         if len > LONG_LINE_CHARS {
-            return (0..len).step_by(self.columns).collect();
+            return WrappedLine {
+                line,
+                len,
+                hanging: 0,
+                starts: (0..len).step_by(self.columns).collect(),
+            };
         }
         let text = display_text(&self.buffer.line_string(line).unwrap_or_default());
         let hanging = self.hanging_columns(line);
@@ -132,7 +128,19 @@ impl<'a, W: FnMut(&str, usize) -> Vec<usize>> Rows<'a, W> {
             starts.push(starts[starts.len() - 1] + chars);
             previous_byte = byte;
         }
-        starts
+        WrappedLine {
+            line,
+            len,
+            hanging,
+            starts,
+        }
+    }
+
+    fn hanging_columns(&self, line: usize) -> usize {
+        self.buffer
+            .line_text(line, 0..LIST_PROBE_CHARS)
+            .map_or(0, |prefix| lists::content_column(&prefix))
+            .min(self.columns / 2)
     }
 }
 
@@ -238,7 +246,7 @@ mod tests {
     #[test]
     fn deep_items_keep_half_of_the_width() {
         let buffer = Buffer::from_text(&format!("{}• aaa bbb", " ".repeat(12)));
-        let rows = Rows::new(&buffer, wrap_at(16), 16);
+        let mut rows = Rows::new(&buffer, wrap_at(16), 16);
         assert_eq!(rows.indent(row(0, 14)), 8);
     }
 
@@ -257,7 +265,7 @@ mod tests {
     #[test]
     fn long_list_items_do_not_hang() {
         let buffer = Buffer::from_text(&format!("• {}", "x".repeat(LONG_LINE_CHARS)));
-        let rows = Rows::new(&buffer, wrap_at(8), 8);
+        let mut rows = Rows::new(&buffer, wrap_at(8), 8);
         assert_eq!(rows.indent(row(0, 8)), 0);
     }
 
