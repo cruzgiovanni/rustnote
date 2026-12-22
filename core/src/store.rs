@@ -1,4 +1,5 @@
 use crate::files::write_atomically;
+use crate::state::State;
 use std::cmp::Reverse;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -61,6 +62,7 @@ pub struct Store {
     notes: PathBuf,
     trash: PathBuf,
     latest_note: LatestRevision,
+    latest_state: LatestRevision,
 }
 
 impl Store {
@@ -79,6 +81,7 @@ impl Store {
             notes,
             trash,
             latest_note: LatestRevision::default(),
+            latest_state: LatestRevision::default(),
         })
     }
 
@@ -179,6 +182,11 @@ impl Store {
     ) -> io::Result<()> {
         self.latest_note
             .write(revision, || self.write_with(id, fill))
+    }
+
+    pub fn write_state(&self, state: &State, revision: u64) -> io::Result<()> {
+        self.latest_state
+            .write(revision, || state.save(&State::path_in(&self.root)))
     }
 
     pub fn list(&self) -> io::Result<Vec<NoteMeta>> {
@@ -580,6 +588,28 @@ mod tests {
         });
         assert_eq!(store.read(&id).unwrap(), REVISIONS.to_string());
         assert_eq!(fs::read_dir(store.notes_dir()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_late_state_never_replaces_a_newer_one() {
+        let (_root, store) = open_store();
+        let at = |cursor| State {
+            cursor,
+            ..State::default()
+        };
+        store.write_state(&at(2), 2).unwrap();
+        store.write_state(&at(1), 1).unwrap();
+        let saved = State::load(&State::path_in(store.root())).unwrap();
+        assert_eq!(saved, at(2));
+    }
+
+    #[test]
+    fn the_state_and_the_notes_count_their_revisions_apart() {
+        let (_root, store) = open_store();
+        let id = store.create().unwrap();
+        store.write_state(&State::default(), 9).unwrap();
+        write_text(&store, &id, 1, "text").unwrap();
+        assert_eq!(store.read(&id).unwrap(), "text");
     }
 
     #[test]
