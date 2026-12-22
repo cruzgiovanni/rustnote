@@ -78,8 +78,8 @@ impl Buffer {
         self.rope.char_to_line(char_idx.min(self.rope.len_chars()))
     }
 
-    pub fn chars(&self) -> impl Iterator<Item = char> + Clone + '_ {
-        self.rope.chars()
+    pub fn chars(&self) -> impl Iterator<Item = char> + '_ {
+        self.rope.chunks().flat_map(str::chars)
     }
 
     pub fn slice(&self, range: Range<usize>) -> String {
@@ -308,6 +308,7 @@ mod tests {
             assert_eq!(buffer.len_chars(), model.chars().count());
         }
         assert_eq!(buffer.to_string(), model);
+        assert!(buffer.chars().eq(model.chars()));
         let expected = model_lines(&model);
         assert_eq!(buffer.len_lines(), expected.len());
         for (index, line) in expected.iter().enumerate() {
