@@ -10,6 +10,7 @@ use rustnote_core::store::Store;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 const CONTEXT: &str = "NoteList";
 
@@ -114,7 +115,7 @@ enum Direction {
 
 pub struct NoteList {
     kind: ListKind,
-    store: Rc<Store>,
+    store: Arc<Store>,
     cards: Vec<Card>,
     visible: Vec<usize>,
     previews: HashMap<String, Preview>,
@@ -146,7 +147,7 @@ pub struct ListContent {
 impl NoteList {
     pub fn new(
         content: ListContent,
-        store: Rc<Store>,
+        store: Arc<Store>,
         palette: Palette,
         window: &Window,
         cx: &mut Context<Self>,
