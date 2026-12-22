@@ -3,6 +3,7 @@ use std::cmp::Reverse;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const EXTENSION: &str = "md";
@@ -34,10 +35,32 @@ struct TrashEntry {
     path: PathBuf,
 }
 
+#[derive(Default)]
+struct LatestRevision(Mutex<u64>);
+
+impl LatestRevision {
+    fn write(&self, revision: u64, write: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let mut latest = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if revision > *latest {
+            write()?;
+            *latest = revision;
+        }
+        Ok(())
+    }
+
+    fn delete(&self, revision: u64, delete: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let mut latest = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        delete()?;
+        *latest = revision.max(*latest);
+        Ok(())
+    }
+}
+
 pub struct Store {
     root: PathBuf,
     notes: PathBuf,
     trash: PathBuf,
+    latest_note: LatestRevision,
 }
 
 impl Store {
@@ -51,7 +74,12 @@ impl Store {
         let trash = root.join(TRASH_DIR);
         fs::create_dir_all(&notes)?;
         fs::create_dir_all(&trash)?;
-        Ok(Self { root, notes, trash })
+        Ok(Self {
+            root,
+            notes,
+            trash,
+            latest_note: LatestRevision::default(),
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -127,6 +155,10 @@ impl Store {
         fs::remove_file(self.note_path(id)?)
     }
 
+    pub fn delete_revision(&self, id: &str, revision: u64) -> io::Result<()> {
+        self.latest_note.delete(revision, || self.delete(id))
+    }
+
     pub fn write(&self, id: &str, text: &str) -> io::Result<()> {
         self.write_with(id, |writer| writer.write_all(text.as_bytes()))
     }
@@ -137,6 +169,16 @@ impl Store {
         fill: impl FnOnce(&mut dyn Write) -> io::Result<()>,
     ) -> io::Result<()> {
         write_atomically(&self.note_path(id)?, fill)
+    }
+
+    pub fn write_revision(
+        &self,
+        id: &str,
+        revision: u64,
+        fill: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.latest_note
+            .write(revision, || self.write_with(id, fill))
     }
 
     pub fn list(&self) -> io::Result<Vec<NoteMeta>> {
@@ -339,7 +381,8 @@ fn read_head(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::buffer::Buffer;
-    use std::thread::sleep;
+    use std::sync::Barrier;
+    use std::thread::{scope, sleep};
 
     const HOUR: Duration = Duration::from_secs(3_600);
 
@@ -463,6 +506,80 @@ mod tests {
         assert!(outcome.is_err());
         assert_eq!(store.read(&id).unwrap(), "original");
         assert_eq!(file_names(store.notes_dir()), vec![format!("{id}.md")]);
+    }
+
+    fn write_text(store: &Store, id: &str, revision: u64, text: &str) -> io::Result<()> {
+        store.write_revision(id, revision, |writer| writer.write_all(text.as_bytes()))
+    }
+
+    #[test]
+    fn a_late_write_never_replaces_a_newer_revision() {
+        let (_root, store) = open_store();
+        let id = store.create().unwrap();
+        write_text(&store, &id, 2, "newer").unwrap();
+        for late in [1, 2] {
+            write_text(&store, &id, late, "late").unwrap();
+            assert_eq!(store.read(&id).unwrap(), "newer");
+        }
+        write_text(&store, &id, 3, "newest").unwrap();
+        assert_eq!(store.read(&id).unwrap(), "newest");
+    }
+
+    #[test]
+    fn a_revision_that_failed_can_be_written_again() {
+        let (_root, store) = open_store();
+        let id = note(&store, "before");
+        store
+            .write_revision(&id, 1, |_| Err(io::Error::other("disk full")))
+            .unwrap_err();
+        assert_eq!(store.read(&id).unwrap(), "before");
+        write_text(&store, &id, 1, "after").unwrap();
+        assert_eq!(store.read(&id).unwrap(), "after");
+    }
+
+    #[test]
+    fn a_late_write_does_not_bring_a_deleted_note_back() {
+        let (_root, store) = open_store();
+        let id = note(&store, "gone");
+        store.delete_revision(&id, 2).unwrap();
+        for late in [1, 2] {
+            write_text(&store, &id, late, "late").unwrap();
+        }
+        assert!(listed_ids(&store).is_empty());
+    }
+
+    #[test]
+    fn a_failed_deletion_leaves_the_revision_to_be_written() {
+        let (_root, store) = open_store();
+        let id = note(&store, "before");
+        store.delete_revision("missing", 1).unwrap_err();
+        write_text(&store, &id, 1, "after").unwrap();
+        assert_eq!(store.read(&id).unwrap(), "after");
+    }
+
+    #[test]
+    fn revisions_racing_to_the_disk_end_on_the_newest() {
+        const WRITERS: u64 = 8;
+        const REVISIONS: u64 = 200;
+        let (_root, store) = open_store();
+        let id = store.create().unwrap();
+        let start = Barrier::new(WRITERS as usize);
+        scope(|threads| {
+            for writer in 0..WRITERS {
+                let (store, id, start) = (&store, &id, &start);
+                threads.spawn(move || {
+                    start.wait();
+                    for revision in (1..=REVISIONS).filter(|revision| revision % WRITERS == writer)
+                    {
+                        write_text(store, id, revision, &revision.to_string()).unwrap();
+                        let on_disk: u64 = store.read(id).unwrap().parse().unwrap();
+                        assert!(on_disk >= revision, "{on_disk} replaced {revision}");
+                    }
+                });
+            }
+        });
+        assert_eq!(store.read(&id).unwrap(), REVISIONS.to_string());
+        assert_eq!(fs::read_dir(store.notes_dir()).unwrap().count(), 1);
     }
 
     #[test]
