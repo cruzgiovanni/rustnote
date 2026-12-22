@@ -163,6 +163,10 @@ cargo test --workspace
 
 Raise the version in `app/Cargo.toml` and push it to `main`. The release workflow notices the new version, runs the tests, builds the app, publishes `Rustnote.zip` on GitHub Releases as `v<version>` and updates the Homebrew cask in `Casks/rustnote.rb`. Pushes that keep the version do not release anything.
 
+## Dependency updates
+
+Dependabot checks crates.io every morning. A new GPUI release opens one pull request that moves `gpui` and `gpui_platform` together; minor and patch releases of the other crates arrive grouped in another. Every pull request runs the CI workflow on a Mac: formatting, clippy, the tests and a full `scripts/bundle.sh` build. Nothing merges on its own, so each update waits for a review.
+
 ## Changing the icon
 
 The icon is designed in Icon Composer (`assets/AppIcon.icon`). After changing it, run `scripts/compile-icon.sh` on a Mac with Xcode 26 or newer and commit `assets/compiled`. `assets/icon.png` is the picture at the top of this page; export it again from Icon Composer. Releases fail with a clear message if the icon changed and was not compiled again.
