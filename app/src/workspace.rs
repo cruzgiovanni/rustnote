@@ -19,7 +19,7 @@ use rustnote_core::state::State;
 use rustnote_core::store::{NoteMeta, Store};
 use std::io;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const TITLEBAR_HEIGHT: f32 = 28.;
@@ -171,7 +171,7 @@ struct Toast {
 }
 
 pub struct Workspace {
-    store: Rc<Store>,
+    store: Arc<Store>,
     notes: Vec<String>,
     current: usize,
     editor: Entity<Editor>,
@@ -182,7 +182,8 @@ pub struct Workspace {
     palette: Palette,
     problems: Vec<String>,
     error: Option<String>,
-    dirty: bool,
+    revision: u64,
+    saved_revision: u64,
     pending_save: Option<Task<()>>,
     _subscriptions: [Subscription; 5],
 }
@@ -223,7 +224,7 @@ impl Workspace {
             }
         });
         Self {
-            store: Rc::new(library.store),
+            store: Arc::new(library.store),
             notes: library.notes,
             current: library.current,
             editor,
@@ -234,7 +235,8 @@ impl Workspace {
             palette: style.palette,
             problems,
             error: (!library.problems.is_empty()).then(|| library.problems.join("\n")),
-            dirty: false,
+            revision: 0,
+            saved_revision: 0,
             pending_save: None,
             _subscriptions: [edited, quitting, restyle, appearance, activation],
         }
@@ -264,38 +266,57 @@ impl Workspace {
     }
 
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
-        self.dirty = true;
+        self.revision += 1;
         self.pending_save = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
             if let Some(this) = this.upgrade() {
-                this.update(cx, |this, cx| this.save_and_report(cx));
+                let writing = this.update(cx, |this, cx| this.write_in_background(cx));
+                let written = writing.await;
+                this.update(cx, |this, cx| this.finish_save(written, cx));
             }
         }));
     }
 
-    fn save_and_report(&mut self, cx: &mut Context<Self>) {
-        self.error = self
-            .save(cx)
-            .err()
-            .map(|error| format!("could not save this note: {error}"));
+    fn write_in_background(&self, cx: &mut Context<Self>) -> Task<io::Result<u64>> {
+        let (store, revision) = (Arc::clone(&self.store), self.revision);
+        let id = self.notes[self.current].clone();
+        let buffer = self.editor.read(cx).buffer().clone();
+        cx.background_spawn(async move {
+            store.write_revision(&id, revision, |writer| buffer.write_to(writer))?;
+            Ok(revision)
+        })
+    }
+
+    fn finish_save(&mut self, written: io::Result<u64>, cx: &mut Context<Self>) {
+        self.error = match written {
+            Ok(revision) => {
+                self.mark_saved(revision, cx);
+                None
+            }
+            Err(error) => Some(format!("could not save this note: {error}")),
+        };
         cx.notify();
     }
 
     fn save(&mut self, cx: &mut Context<Self>) -> io::Result<()> {
-        if !self.dirty {
+        if self.revision == self.saved_revision {
             return Ok(());
         }
-        let store = &self.store;
+        let buffer = self.editor.read(cx).buffer();
         let id = &self.notes[self.current];
+        self.store
+            .write_revision(id, self.revision, |writer| buffer.write_to(writer))?;
+        self.mark_saved(self.revision, cx);
+        Ok(())
+    }
+
+    fn mark_saved(&mut self, revision: u64, cx: &mut Context<Self>) {
+        self.saved_revision = revision;
         self.editor.update(cx, |editor, _| {
-            store.write_with(id, |writer| editor.buffer().write_to(writer))?;
             if editor.buffer().needs_compaction() {
                 editor.buffer_mut().compact();
             }
-            io::Result::Ok(())
-        })?;
-        self.dirty = false;
-        Ok(())
+        });
     }
 
     fn leave_current_note(&mut self, cx: &mut Context<Self>) -> bool {
@@ -684,17 +705,17 @@ impl Workspace {
                 format!("could not save this note before deleting it, so it was kept: {error}")
             })?;
         }
-        let deleted = if immediately {
-            self.store.delete(id)
-        } else {
-            self.store.move_to_trash(id)
+        let deleted = match (immediately, is_current) {
+            (false, _) => self.store.move_to_trash(id),
+            (true, false) => self.store.delete(id),
+            (true, true) => self.store.delete_revision(id, self.revision),
         };
         deleted.map_err(|error| format!("could not delete this note: {error}"))?;
         self.notes.remove(position);
         match replacement {
             Some((next_id, text)) => {
                 self.pending_save = None;
-                self.dirty = false;
+                self.saved_revision = self.revision;
                 if !self.notes.contains(&next_id) {
                     self.notes.insert(0, next_id.clone());
                 }
@@ -740,7 +761,7 @@ impl Workspace {
                 return;
             }
         };
-        let (store, palette) = (Rc::clone(&self.store), self.palette);
+        let (store, palette) = (Arc::clone(&self.store), self.palette);
         let list = cx.new(|cx| NoteList::new(content, store, palette, window, cx));
         let events = cx.subscribe_in(&list, window, |this, list, event, window, cx| {
             this.handle_list_event(list.clone(), event, window, cx);
