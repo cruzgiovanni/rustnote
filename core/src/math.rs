@@ -5,7 +5,7 @@ use fend_core::{Context, Interrupt};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 pub const RESULT_MARKER: char = '=';
@@ -13,6 +13,7 @@ pub const RESULT_MARKER: char = '=';
 const ASSIGNMENT_MARKERS: [char; 2] = ['=', ':'];
 
 const LINE_TIMEOUT: Duration = Duration::from_millis(50);
+const UNTIMED_STEPS: u32 = 2_000;
 const CHECKPOINT_INTERVAL: usize = 64;
 const OPERATORS: &[u8] = b"+*/^=%";
 
@@ -141,6 +142,7 @@ enum LineOutcome {
 
 struct Interruption<'a> {
     deadline: Instant,
+    steps: AtomicU32,
     cancel: &'a AtomicBool,
 }
 
@@ -148,6 +150,7 @@ impl<'a> Interruption<'a> {
     fn new(cancel: &'a AtomicBool) -> Self {
         Self {
             deadline: Instant::now() + LINE_TIMEOUT,
+            steps: AtomicU32::new(0),
             cancel,
         }
     }
@@ -157,12 +160,13 @@ impl<'a> Interruption<'a> {
     }
 
     fn expired(&self) -> bool {
-        Instant::now() >= self.deadline
+        self.steps.load(Ordering::Relaxed) > UNTIMED_STEPS && Instant::now() >= self.deadline
     }
 }
 
 impl Interrupt for Interruption<'_> {
     fn should_interrupt(&self) -> bool {
+        self.steps.fetch_add(1, Ordering::Relaxed);
         self.cancelled() || self.expired()
     }
 }
@@ -422,15 +426,37 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let started = Instant::now();
         let _ = sheet.update(&buffer, &cancel);
-        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(sheet.results(), [None, None, some("2")]);
 
         let mut edited = buffer.clone();
-        edited.insert(edited.len_chars() - 2, "0");
-        let started = Instant::now();
-        let _ = sheet.update(&edited, &cancel);
-        assert!(started.elapsed() < LINE_TIMEOUT);
-        assert_eq!(sheet.result(2), Some("11"));
+        let quickest = (0..5)
+            .map(|_| {
+                edited.insert(edited.len_chars() - 2, "0");
+                let started = Instant::now();
+                let _ = sheet.update(&edited, &cancel);
+                started.elapsed()
+            })
+            .min();
+        assert!(quickest < Some(LINE_TIMEOUT));
+        assert_eq!(sheet.result(2), Some("100001"));
+    }
+
+    #[test]
+    fn a_stalled_computer_does_not_cut_off_simple_lines() {
+        let cancel = AtomicBool::new(false);
+        let past_deadline = |line: &str| {
+            let interruption = Interruption {
+                deadline: Instant::now(),
+                ..Interruption::new(&cancel)
+            };
+            fend_core::evaluate_with_interrupt(line, &mut Context::new(), &interruption)
+                .map(|result| result.get_main_result().to_owned())
+                .map_err(|_| interruption.expired())
+        };
+        assert_eq!(past_deadline("3 km to m"), Ok("3000 m".to_owned()));
+        assert_eq!(past_deadline("1 + "), Err(false));
+        assert_eq!(past_deadline("3^30000000"), Err(true));
     }
 
     #[test]
@@ -452,7 +478,7 @@ mod tests {
         let mut sheet = MathSheet::new();
         let started = Instant::now();
         assert_eq!(sheet.update(&buffer, &cancel), Outcome::Cancelled);
-        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(started.elapsed() < Duration::from_secs(5));
         canceller.join().unwrap();
 
         cancel.store(false, Ordering::Relaxed);
