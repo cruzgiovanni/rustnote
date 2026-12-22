@@ -179,6 +179,8 @@ pub struct Workspace {
     find_bar: Option<FindBar>,
     toast: Option<Toast>,
     state: State,
+    state_revision: u64,
+    pending_state: Option<Task<()>>,
     palette: Palette,
     problems: Vec<String>,
     error: Option<String>,
@@ -232,6 +234,8 @@ impl Workspace {
             find_bar: None,
             toast: None,
             state: library.state,
+            state_revision: 0,
+            pending_state: None,
             palette: style.palette,
             problems,
             error: (!library.problems.is_empty()).then(|| library.problems.join("\n")),
@@ -359,15 +363,34 @@ impl Workspace {
     }
 
     fn remember(&mut self, cx: &App) -> io::Result<()> {
-        self.state.last_note = Some(self.notes[self.current].clone());
-        self.state.cursor = self.editor.read(cx).selection().head;
-        self.state.save(&State::path_in(self.store.root()))
+        self.update_state(cx);
+        self.save_state()
     }
 
-    fn remember_or_report(&mut self, cx: &mut Context<Self>) {
-        if let Err(error) = self.remember(cx) {
-            self.report(format!("could not remember the open note: {error}"), cx);
-        }
+    fn remember_soon(&mut self, cx: &mut Context<Self>) {
+        self.update_state(cx);
+        self.state_revision += 1;
+        let (store, revision) = (Arc::clone(&self.store), self.state_revision);
+        let state = self.state.clone();
+        self.pending_state = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
+            let writing = cx.background_spawn(async move { store.write_state(&state, revision) });
+            if let (Err(error), Some(this)) = (writing.await, this.upgrade()) {
+                this.update(cx, |this, cx| {
+                    this.report(format!("could not remember the open note: {error}"), cx);
+                });
+            }
+        }));
+    }
+
+    fn update_state(&mut self, cx: &App) {
+        self.state.last_note = Some(self.notes[self.current].clone());
+        self.state.cursor = self.editor.read(cx).selection().head;
+    }
+
+    fn save_state(&mut self) -> io::Result<()> {
+        self.state_revision += 1;
+        self.store.write_state(&self.state, self.state_revision)
     }
 
     fn toggle_pin(&mut self, _: &TogglePin, window: &mut Window, cx: &mut Context<Self>) {
@@ -389,10 +412,7 @@ impl Workspace {
 
     fn set_pinned(&mut self, id: &str, pinned: bool, cx: &mut Context<Self>) {
         self.state.set_pinned(id, pinned);
-        let saved = self
-            .state
-            .save(&State::path_in(self.store.root()))
-            .and_then(|()| self.reload_notes());
+        let saved = self.save_state().and_then(|()| self.reload_notes());
         if let Err(error) = saved {
             self.report(format!("could not pin that note: {error}"), cx);
             return;
@@ -425,7 +445,7 @@ impl Workspace {
                 self.error = None;
                 self.editor
                     .update(cx, |editor, cx| editor.set_text(&text, cx));
-                self.remember_or_report(cx);
+                self.remember_soon(cx);
             }
             Err(error) => self.error = Some(format!("could not open that note: {error}")),
         }
@@ -510,7 +530,7 @@ impl Workspace {
                 self.current = first_unpinned;
                 self.error = None;
                 self.editor.update(cx, |editor, cx| editor.set_text("", cx));
-                self.remember_or_report(cx);
+                self.remember_soon(cx);
             }
             Err(error) => self.error = Some(format!("could not create a note: {error}")),
         }
@@ -562,7 +582,7 @@ impl Workspace {
             pinned: self.state.is_pinned(id),
         };
         self.state.set_pinned(id, false);
-        self.remember_or_report(cx);
+        self.remember_soon(cx);
         let went_to_trash = !cx.global::<Preferences>().settings().delete_immediately;
         self.show_toast(went_to_trash.then_some(deleted), cx);
         cx.notify();
