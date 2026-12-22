@@ -1,6 +1,6 @@
 cask "rustnote" do
-  version "0.2.0"
-  sha256 "62d30a36fcaa35ac1ffaf3d4dc6efcd0e5635ed4505dcbaa4a5024668d25292b"
+  version "0.2.1"
+  sha256 "96f0057c8bed444098239d36a35e3da93708f5391a689501f3f999e786d529bd"
 
   url "https://github.com/cruzgiovanni/rustnote/releases/download/v#{version}/Rustnote.zip"
   name "Rustnote"
