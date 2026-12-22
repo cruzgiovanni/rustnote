@@ -11,7 +11,7 @@ use gpui::{
 };
 use rustnote_core::buffer::Buffer;
 use rustnote_core::commands::{self, NoteCommand};
-use rustnote_core::lists::CHECKED;
+use rustnote_core::lists::{CHECKED, RING, SQUARE};
 use rustnote_core::markdown::{Kind, Span, Viewport, overlay, split_markers, visible_lines};
 use rustnote_core::{math, sum};
 use std::ops::Range;
@@ -23,6 +23,9 @@ const CURSOR_HEIGHT_RATIO: f32 = 1.25;
 const CHECKBOX_RATIO: f32 = 0.95;
 const CHECKBOX_STROKE: f32 = 1.5;
 const CHECKBOX_HIT_SLOP: f32 = 4.;
+const BULLET_RATIO: f32 = 0.5;
+const BULLET_STROKE: f32 = 1.5;
+const SQUARE_BULLET_RADIUS: f32 = 1.;
 const BADGE_PADDING_X: f32 = 5.;
 const BADGE_HEIGHT_RATIO: f32 = 1.45;
 const BADGE_RADIUS: f32 = 5.;
@@ -32,7 +35,7 @@ const CURRENT_FIND_OPACITY: f32 = 0.45;
 const COMMAND_MENU_GAP: f32 = 4.;
 const COMMAND_LINE_GAP_RATIO: f32 = 0.5;
 
-pub type WrapFn<'a> = Box<dyn FnMut(&str) -> Vec<usize> + 'a>;
+pub type WrapFn<'a> = Box<dyn FnMut(&str, usize) -> Vec<usize> + 'a>;
 
 #[derive(Clone, Copy)]
 pub struct Metrics {
@@ -51,7 +54,7 @@ impl Metrics {
         }
     }
 
-    fn long_line_columns(&self) -> usize {
+    fn columns(&self) -> usize {
         (self.wrap_width / self.char_width).floor().max(1.) as usize
     }
 }
@@ -61,7 +64,8 @@ pub fn rows<'a>(buffer: &'a Buffer, metrics: &Metrics, window: &Window) -> Rows<
         .text_system()
         .line_wrapper(font(FONT_FAMILY), metrics.font_size);
     let width = metrics.wrap_width;
-    let wrap: WrapFn<'a> = Box::new(move |text: &str| {
+    let char_width = metrics.char_width;
+    let mut breaks = move |text: &str, width: Pixels, limit: usize| -> Vec<usize> {
         wrapper
             .wrap_line(
                 &[LineFragment::text(text)],
@@ -69,9 +73,22 @@ pub fn rows<'a>(buffer: &'a Buffer, metrics: &Metrics, window: &Window) -> Rows<
                 IndentAdjustment::NoIndent,
             )
             .map(|boundary| boundary.ix)
+            .take(limit)
             .collect()
+    };
+    let wrap: WrapFn<'a> = Box::new(move |text: &str, hanging: usize| {
+        if hanging == 0 {
+            return breaks(text, width, usize::MAX);
+        }
+        let mut starts = breaks(text, width, 1);
+        if let Some(&first) = starts.first() {
+            let hanging_width = width - char_width * hanging as f32;
+            let rest = breaks(&text[first..], hanging_width, usize::MAX);
+            starts.extend(rest.into_iter().map(|start| first + start));
+        }
+        starts
     });
-    Rows::new(buffer, wrap, metrics.long_line_columns())
+    Rows::new(buffer, wrap, metrics.columns())
 }
 
 pub struct EditorLayout {
@@ -186,6 +203,7 @@ pub struct Frame {
     selections: Vec<PaintQuad>,
     cursor: Option<PaintQuad>,
     badges: Vec<PaintQuad>,
+    bullets: Vec<PaintQuad>,
     found: Vec<PaintQuad>,
     results: Vec<MathResult>,
 }
@@ -204,6 +222,7 @@ struct MathResult {
 struct VisibleRow {
     row: Row,
     end: usize,
+    indent: usize,
     is_last_in_line: bool,
 }
 
@@ -288,6 +307,7 @@ impl EditorElement {
         let mut laid_rows: Vec<LaidRow> = Vec::with_capacity(visible.len());
         let mut checkboxes = Vec::new();
         let mut badges = Vec::new();
+        let mut bullets = Vec::new();
         for group in visible.chunk_by(|left, right| left.row.line == right.row.line) {
             let line = group[0].row.line;
             let first_column = group[0].row.start;
@@ -332,6 +352,7 @@ impl EditorElement {
                     window
                         .text_system()
                         .shape_line(text.clone(), style.font_size, &runs, None);
+                let indent = char_width * visible_row.indent as f32;
                 laid_rows.push(LaidRow {
                     line,
                     start,
@@ -339,7 +360,7 @@ impl EditorElement {
                     is_last_in_line: visible_row.is_last_in_line,
                     text,
                     shaped,
-                    origin: point(text_bounds.left(), row_top),
+                    origin: point(text_bounds.left() + indent, row_top),
                 });
                 row_top += metrics.row_height(line);
                 let laid = &laid_rows[laid_rows.len() - 1];
@@ -356,6 +377,9 @@ impl EditorElement {
                             cell,
                             checked: laid.text[span.start..].starts_with(CHECKED),
                         }),
+                        Kind::Bullet => {
+                            bullets.push(bullet(cell, &laid.text[span.start..], &style));
+                        }
                         Kind::Command => badges.push(badge(cell, &style)),
                         _ => {}
                     }
@@ -412,6 +436,7 @@ impl EditorElement {
             selections,
             cursor,
             badges,
+            bullets,
             found,
             results,
         }
@@ -488,6 +513,7 @@ impl Element for EditorElement {
                 .iter()
                 .chain(&frame.selections)
                 .chain(&frame.badges)
+                .chain(&frame.bullets)
             {
                 window.paint_quad(quad.clone());
             }
@@ -528,7 +554,7 @@ impl Element for EditorElement {
     }
 }
 
-fn visible_rows<W: FnMut(&str) -> Vec<usize>>(
+fn visible_rows<W: FnMut(&str, usize) -> Vec<usize>>(
     rows: &mut Rows<'_, W>,
     anchor: Row,
     count: usize,
@@ -539,6 +565,7 @@ fn visible_rows<W: FnMut(&str) -> Vec<usize>>(
         visible.push(VisibleRow {
             row,
             end: rows.end(row),
+            indent: rows.indent(row),
             is_last_in_line: rows.is_last_in_line(row),
         });
         current = rows.next(row);
@@ -574,17 +601,36 @@ fn badge(cell: Bounds<Pixels>, style: &EditorStyle) -> PaintQuad {
     .corner_radii(px(BADGE_RADIUS))
 }
 
+fn centered_square(cell: Bounds<Pixels>, side: Pixels) -> Bounds<Pixels> {
+    let center = cell.center();
+    Bounds::new(
+        point(
+            (center.x - side / 2.).round(),
+            (center.y - side / 2.).round(),
+        ),
+        size(side, side),
+    )
+}
+
+fn bullet(cell: Bounds<Pixels>, text: &str, style: &EditorStyle) -> PaintQuad {
+    let side = (style.font_size * BULLET_RATIO).round();
+    let bounds = centered_square(cell, side);
+    let color = style.palette.text;
+    if text.starts_with(RING) {
+        outline(bounds, color, BorderStyle::Solid)
+            .border_widths(px(BULLET_STROKE))
+            .corner_radii(side / 2.)
+    } else if text.starts_with(SQUARE) {
+        fill(bounds, color).corner_radii(px(SQUARE_BULLET_RADIUS))
+    } else {
+        fill(bounds, color).corner_radii(side / 2.)
+    }
+}
+
 fn paint_checkbox(checkbox: &Checkbox, style: &EditorStyle, window: &mut Window) {
     let palette = &style.palette;
     let diameter = (style.font_size * CHECKBOX_RATIO).round();
-    let center = checkbox.cell.center();
-    let bounds = Bounds::new(
-        point(
-            (center.x - diameter / 2.).round(),
-            (center.y - diameter / 2.).round(),
-        ),
-        size(diameter, diameter),
-    );
+    let bounds = centered_square(checkbox.cell, diameter);
     if !checkbox.checked {
         window.paint_quad(
             outline(bounds, palette.muted, BorderStyle::Solid)
@@ -749,14 +795,14 @@ fn text_run(kind: Kind, len: usize, underlined: bool, style: &EditorStyle, font:
     let palette = &style.palette;
     let (color, font) = match kind {
         Kind::Text => (palette.text, font.clone()),
-        Kind::H1 => (palette.h1, font.clone()),
-        Kind::H2 | Kind::Link => (palette.h2, font.clone()),
-        Kind::H3 => (palette.h3, font.clone()),
+        Kind::H1 => (palette.h1, font.clone().bold()),
+        Kind::H2 => (palette.h2, font.clone().bold()),
+        Kind::H3 | Kind::Command => (palette.h3, font.clone().bold()),
+        Kind::Link => (palette.h2, font.clone()),
         Kind::Bold => (palette.text, font.clone().bold()),
         Kind::Italic => (palette.text, font.clone().italic()),
         Kind::Marker | Kind::Done => (palette.muted, font.clone()),
-        Kind::Checkbox => (transparent_black(), font.clone()),
-        Kind::Command => (palette.h3, font.clone().bold()),
+        Kind::Bullet | Kind::Checkbox => (transparent_black(), font.clone()),
         Kind::Variable => (palette.h1, font.clone()),
     };
     TextRun {
@@ -806,15 +852,29 @@ mod tests {
         assert!(slice_spans(&spans, &(19..19)).is_empty());
     }
 
-    #[test]
-    fn links_and_composing_text_are_underlined() {
-        let style = EditorStyle {
+    fn style() -> EditorStyle {
+        EditorStyle {
             palette: crate::style::Palette::from(
                 &rustnote_core::theme::Theme::builtin_by_name(rustnote_core::theme::DEFAULT_THEME)
                     .expect("the default theme is built in"),
             ),
             font_size: px(14.),
-        };
+        }
+    }
+
+    #[test]
+    fn headings_are_bold() {
+        let regular = font(FONT_FAMILY);
+        let font_of = |kind| text_run(kind, 1, false, &style(), &regular).font;
+        for heading in [Kind::H1, Kind::H2, Kind::H3] {
+            assert_eq!(font_of(heading), regular.clone().bold());
+        }
+        assert_eq!(font_of(Kind::Text), regular);
+    }
+
+    #[test]
+    fn links_and_composing_text_are_underlined() {
+        let style = style();
         let spans = [span(0, 4, Kind::Text), span(4, 9, Kind::Link)];
         let runs = text_runs(&spans, Some(1..3), &style, &font(FONT_FAMILY));
         let pieces: Vec<(usize, bool)> = runs

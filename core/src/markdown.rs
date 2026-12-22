@@ -5,7 +5,7 @@ use std::ops::Range;
 const MAX_HEADING_INDENT: usize = 3;
 const MAX_HEADING_LEVEL: usize = 6;
 const HEADING_PROBE_CHARS: usize = MAX_HEADING_INDENT + MAX_HEADING_LEVEL + 1;
-const LIST_PROBE_CHARS: usize = 64;
+pub const LIST_PROBE_CHARS: usize = 64;
 const BOLD_MARKER_LEN: usize = 2;
 const ITALIC_MARKER_LEN: usize = 1;
 const EMPHASIS_MARKERS: [u8; 2] = *b"*_";
@@ -28,6 +28,7 @@ pub enum Kind {
     Bold,
     Italic,
     Marker,
+    Bullet,
     Checkbox,
     Done,
     Command,
@@ -263,7 +264,7 @@ fn style_item(text: &str, item: Item, column: usize, out: &mut Vec<Span>) {
         let marker = item.marker_bytes();
         push_text(out, 0, marker.start);
         let kind = match item.marker {
-            Marker::Bullet => Kind::Text,
+            Marker::Bullet => Kind::Bullet,
             Marker::Unchecked | Marker::Checked => Kind::Checkbox,
         };
         out.push(Span {
@@ -663,6 +664,23 @@ mod tests {
                 (Kind::Checkbox, "☐"),
                 (Kind::Text, " comprar "),
                 (Kind::Bold, "**pão**"),
+            ]
+        );
+    }
+
+    #[test]
+    fn bullets_have_their_own_span() {
+        let line = "    ◦ pão";
+        let kinds: Vec<(Kind, &str)> = spans(line)
+            .iter()
+            .map(|span| (span.kind, &line[span.start..span.end]))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (Kind::Text, "    "),
+                (Kind::Bullet, "◦"),
+                (Kind::Text, " pão"),
             ]
         );
     }

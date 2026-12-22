@@ -3,7 +3,10 @@ use std::ops::Range;
 
 pub const INDENT: &str = "    ";
 
-const BULLETS: [char; 3] = ['•', '◦', '▪'];
+const DISC: char = '•';
+pub const RING: char = '◦';
+pub const SQUARE: char = '▪';
+const BULLETS: [char; 3] = [DISC, RING, SQUARE];
 pub const UNCHECKED: char = '☐';
 pub const CHECKED: char = '☑';
 const BULLET_SHORTCUTS: [&str; 2] = ["* ", "- "];
@@ -216,6 +219,26 @@ fn split_marker(line: &str) -> (Option<Marker>, &str) {
         .unwrap_or((None, rest))
 }
 
+pub fn content_column(line: &str) -> usize {
+    let content = match split_marker(line) {
+        (Some(_), content) => Some(content),
+        (None, rest) => numbered_content(rest),
+    };
+    content.map_or(0, |content| {
+        line[..line.len() - content.len()].chars().count()
+    })
+}
+
+fn numbered_content(rest: &str) -> Option<&str> {
+    let content = rest.trim_start_matches(|character: char| character.is_ascii_digit());
+    if content.len() == rest.len() {
+        return None;
+    }
+    content
+        .strip_prefix(['.', ')'])
+        .and_then(|content| content.strip_prefix(' '))
+}
+
 fn leading_spaces(line: &str) -> usize {
     line.bytes().take_while(|&byte| byte == b' ').count()
 }
@@ -254,6 +277,25 @@ mod tests {
             "leite\n☐ pão\n"
         );
         assert_eq!(as_pasted_checkboxes("leite\npão", true), "☐ leite\n☐ pão");
+    }
+
+    #[test]
+    fn content_starts_after_the_marker() {
+        for (line, expected) in [
+            ("• leite", 2),
+            ("    ◦ leite", 6),
+            ("☑ pão", 2),
+            ("- [ ] pão", 6),
+            ("- pão", 2),
+            ("1. pão", 3),
+            ("  12) pão", 6),
+            ("1.5 kg de pão", 0),
+            ("2026 foi bom", 0),
+            ("    pão", 0),
+            ("", 0),
+        ] {
+            assert_eq!(content_column(line), expected, "{line:?}");
+        }
     }
 
     #[test]

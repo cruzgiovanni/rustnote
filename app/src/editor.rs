@@ -642,7 +642,7 @@ impl Editor {
         let row = rows.of_char(head);
         let goal = self
             .goal_column
-            .unwrap_or(head - self.buffer.line_to_char(row.line) - row.start);
+            .unwrap_or(rows.indent(row) + head - self.buffer.line_to_char(row.line) - row.start);
         let target = if up {
             rows.previous(row)
         } else {
@@ -656,7 +656,8 @@ impl Editor {
                 } else {
                     end - 1
                 };
-                self.buffer.line_to_char(target.line) + (target.start + goal).min(last)
+                let column = goal.saturating_sub(rows.indent(target));
+                self.buffer.line_to_char(target.line) + (target.start + column).min(last)
             }
             None if up => 0,
             None => self.buffer.len_chars(),
