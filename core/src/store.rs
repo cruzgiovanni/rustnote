@@ -110,14 +110,17 @@ impl Store {
         read_text_head(&self.note_path(id)?, max_bytes)
     }
 
-    pub fn read_trashed_head(&self, id: &str, max_bytes: u64) -> io::Result<String> {
-        let entry = self
-            .trash_entries()?
-            .into_iter()
-            .filter(|entry| entry.id == id)
-            .max_by_key(|entry| entry.trashed_ms)
-            .ok_or_else(|| not_in_trash(id))?;
-        read_text_head(&entry.path, max_bytes)
+    pub fn read_trashed_head(
+        &self,
+        id: &str,
+        trashed_ms: u128,
+        max_bytes: u64,
+    ) -> io::Result<String> {
+        let head = read_text_head(&self.trash_path(id, trashed_ms)?, max_bytes);
+        head.map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => not_in_trash(id),
+            _ => error,
+        })
     }
 
     pub fn delete(&self, id: &str) -> io::Result<()> {
@@ -220,9 +223,7 @@ impl Store {
     }
 
     fn move_to_trash_at(&self, id: &str, now: SystemTime) -> io::Result<()> {
-        let source = self.note_path(id)?;
-        let name = format!("{id}.{}.{EXTENSION}", epoch_ms(now));
-        fs::rename(source, self.trash.join(name))
+        fs::rename(self.note_path(id)?, self.trash_path(id, epoch_ms(now))?)
     }
 
     fn delete_trash_where(&self, condition: impl Fn(&TrashEntry) -> bool) -> io::Result<usize> {
@@ -246,13 +247,13 @@ impl Store {
     }
 
     fn note_path(&self, id: &str) -> io::Result<PathBuf> {
-        if !is_valid_id(id) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("invalid note id: {id:?}"),
-            ));
-        }
+        let id = valid_id(id)?;
         Ok(self.notes.join(format!("{id}.{EXTENSION}")))
+    }
+
+    fn trash_path(&self, id: &str, trashed_ms: u128) -> io::Result<PathBuf> {
+        let id = valid_id(id)?;
+        Ok(self.trash.join(format!("{id}.{trashed_ms}.{EXTENSION}")))
     }
 }
 
@@ -261,6 +262,16 @@ fn not_in_trash(id: &str) -> io::Error {
         io::ErrorKind::NotFound,
         format!("note {id:?} is not in the trash"),
     )
+}
+
+fn valid_id(id: &str) -> io::Result<&str> {
+    match is_valid_id(id) {
+        true => Ok(id),
+        false => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid note id: {id:?}"),
+        )),
+    }
 }
 
 fn is_valid_id(id: &str) -> bool {
@@ -399,12 +410,25 @@ mod tests {
         let (_root, store) = open_store();
         let id = note(&store, "# Gone\nbody");
         store.move_to_trash(&id).unwrap();
-        assert_eq!(store.read_trashed_head(&id, 6).unwrap(), "# Gone");
+        let trashed_ms = store.trashed_notes().unwrap()[0].trashed_ms;
+        let read = || store.read_trashed_head(&id, trashed_ms, 6);
+        assert_eq!(read().unwrap(), "# Gone");
         store.delete_forever(&id).unwrap();
-        assert_eq!(
-            store.read_trashed_head(&id, 6).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
+        assert_eq!(read().unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn each_trashed_copy_of_a_note_reads_its_own_text() {
+        let (_root, store) = open_store();
+        let id = note(&store, "first");
+        store.move_to_trash_at(&id, UNIX_EPOCH + HOUR).unwrap();
+        store.write(&id, "second").unwrap();
+        store.move_to_trash_at(&id, UNIX_EPOCH + 2 * HOUR).unwrap();
+        for (hours, text) in [(1, "first"), (2, "second")] {
+            let trashed_ms = (hours * HOUR).as_millis();
+            let read = store.read_trashed_head(&id, trashed_ms, 99);
+            assert_eq!(read.unwrap(), text);
+        }
     }
 
     #[test]
@@ -505,6 +529,10 @@ mod tests {
             assert!(store.write(invalid, "x").is_err(), "{invalid:?}");
             assert!(store.move_to_trash(invalid).is_err(), "{invalid:?}");
             assert!(store.restore(invalid).is_err(), "{invalid:?}");
+            assert!(
+                store.read_trashed_head(invalid, 1, 9).is_err(),
+                "{invalid:?}"
+            );
         }
     }
 

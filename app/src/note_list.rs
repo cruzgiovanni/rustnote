@@ -246,12 +246,12 @@ impl NoteList {
     }
 
     fn matches(&mut self, index: usize, query: &str) -> bool {
-        let id = &self.cards[index].id;
+        let card = &self.cards[index];
         let (store, kind) = (&self.store, self.kind);
         let text = self
             .searchable
-            .entry(id.clone())
-            .or_insert_with(|| read(store, kind, id, u64::MAX).map(|text| text.to_lowercase()));
+            .entry(card.id.clone())
+            .or_insert_with(|| read(store, kind, card, u64::MAX).map(|text| text.to_lowercase()));
         match text {
             Ok(text) => text.contains(query),
             Err(_) => true,
@@ -259,12 +259,12 @@ impl NoteList {
     }
 
     fn preview(&mut self, index: usize) -> Preview {
-        let id = &self.cards[index].id;
+        let card = &self.cards[index];
         let (store, kind) = (&self.store, self.kind);
         self.previews
-            .entry(id.clone())
+            .entry(card.id.clone())
             .or_insert_with(|| {
-                read(store, kind, id, PREVIEW_BYTES)
+                read(store, kind, card, PREVIEW_BYTES)
                     .map(|text| {
                         preview_lines(&text)
                             .into_iter()
@@ -670,10 +670,10 @@ impl Render for NoteList {
     }
 }
 
-fn read(store: &Store, kind: ListKind, id: &str, max_bytes: u64) -> Result<String, String> {
+fn read(store: &Store, kind: ListKind, card: &Card, max_bytes: u64) -> Result<String, String> {
     let read = match kind {
-        ListKind::Notes => store.read_head(id, max_bytes),
-        ListKind::Trash => store.read_trashed_head(id, max_bytes),
+        ListKind::Notes => store.read_head(&card.id, max_bytes),
+        ListKind::Trash => store.read_trashed_head(&card.id, card.time_ms, max_bytes),
     };
     read.map_err(|error| format!("Could not read this note: {error}"))
 }
