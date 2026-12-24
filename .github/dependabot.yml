@@ -7,23 +7,33 @@ updates:
       time: "09:00"
       timezone: America/Sao_Paulo
     open-pull-requests-limit: 5
+    allow:
+      - dependency-type: all
     commit-message:
       prefix: chore
       include: scope
     groups:
       gpui:
         patterns:
-          - gpui
-          - gpui_platform
+          - "gpui*"
       libraries:
         patterns:
           - "*"
         exclude-patterns:
-          - gpui
-          - gpui_platform
+          - "gpui*"
         update-types:
           - minor
           - patch
+
+  - package-ecosystem: rust-toolchain
+    directory: /
+    schedule:
+      interval: daily
+      time: "09:00"
+      timezone: America/Sao_Paulo
+    commit-message:
+      prefix: chore
+      include: scope
 
   - package-ecosystem: github-actions
     directory: /

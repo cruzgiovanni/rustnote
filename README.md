@@ -165,7 +165,7 @@ Raise the version in `app/Cargo.toml` and push it to `main`. The release workflo
 
 ## Dependency updates
 
-Dependabot checks crates.io every morning. A new GPUI release opens one pull request that moves `gpui` and `gpui_platform` together; minor and patch releases of the other crates arrive grouped in another. Every pull request runs the CI workflow on a Mac: formatting, clippy, the tests and a full `scripts/bundle.sh` build. Nothing merges on its own, so each update waits for a review.
+Dependabot checks for updates every morning. A new GPUI release opens one pull request that moves all of its crates together; minor and patch releases of every other crate in `Cargo.lock` arrive grouped in another, and each major release gets its own. A new Rust release opens a pull request that moves `rust-toolchain.toml`, the version that CI, releases and local builds use. The GitHub Actions are checked every Monday. Every pull request runs the CI workflow on a Mac: formatting, clippy, the tests and a full `scripts/bundle.sh` build. Nothing merges on its own, so each update waits for a review.
 
 ## Changing the icon
 
