@@ -1,0 +1,29 @@
+name: Measure
+on:
+  push:
+    branches: [tmp/measure-binary-size]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: macos-15-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rust: 1.100.1
+            trim: "no"
+          - rust: 1.101.0
+            trim: "no"
+          - rust: 1.101.0
+            trim: "yes"
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          sed -i '' 's/^channel = .*/channel = "${{ matrix.rust }}"/' rust-toolchain.toml
+          if [ "${{ matrix.trim }}" = no ]; then sed -i '' '/^trim-paths/d' Cargo.toml; fi
+          rustup toolchain install
+          rustc -V
+          scripts/bundle.sh
+          bin=target/release/Rustnote.app/Contents/MacOS/rustnote
+          echo "RESULT rust=${{ matrix.rust }} trim=${{ matrix.trim }} bytes=$(stat -f %z "$bin") home_paths=$(strings - "$bin" | grep -o "$HOME" | wc -l | tr -d ' ') cargo_paths=$(strings - "$bin" | grep -o '/cargo/registry' | wc -l | tr -d ' ')"
