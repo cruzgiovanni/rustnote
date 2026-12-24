@@ -148,7 +148,7 @@ Back up or sync this folder however you like. Uninstalling Rustnote leaves it in
 
 ## Build from source
 
-You need the Rust toolchain and the Xcode Command Line Tools (`xcode-select --install`).
+You need [rustup](https://rustup.rs) and the Xcode Command Line Tools (`xcode-select --install`). The first build downloads the Rust version set in `rust-toolchain.toml`.
 
 ```sh
 git clone https://github.com/cruzgiovanni/rustnote
